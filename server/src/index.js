@@ -4,10 +4,20 @@ const path = require('path');
 const express = require('express');
 const http = require('http');
 const cors = require('cors');
+const mongoose = require('mongoose');
+const pino = require('pino');
+const pinoHttp = require('pino-http');
 const { Server } = require('socket.io');
 const connectDB = require('./config/db');
+const { assertEnv } = require('./config/env');
 const { initializeGateway } = require('./socket/gateway');
 const { authLimiter, keyUploadLimiter, apiLimiter } = require('./middleware/rateLimit');
+
+// Fail fast on weak/missing secrets or a non-replica-set URI in production.
+assertEnv();
+
+// Structured logging with per-request IDs.
+const logger = pino({ level: process.env.LOG_LEVEL || 'info' });
 
 // Import routes
 const authRoutes = require('./routes/auth');
@@ -33,6 +43,7 @@ const io = new Server(server, {
 
 // ── Middleware ──
 app.set('trust proxy', 1); // Trust first proxy for correct IP logging / rate limiting
+app.use(pinoHttp({ logger })); // Request logging with req.id (child loggers per request)
 app.use(cors({
   origin: process.env.CLIENT_URL || 'http://localhost:5173',
   credentials: true,
@@ -45,9 +56,14 @@ app.use('/api/users', apiLimiter, userRoutes);
 app.use('/api/keys', apiLimiter, keyRoutes);
 app.use('/api/messages', apiLimiter, messageRoutes);
 
-// Health check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', timestamp: new Date().toISOString() });
+// Health check — verifies API liveness AND database connectivity
+app.get('/api/health', async (req, res) => {
+  try {
+    await mongoose.connection.db.admin().ping();
+    res.json({ status: 'ok', db: 'up', timestamp: new Date().toISOString() });
+  } catch (error) {
+    res.status(503).json({ status: 'degraded', db: 'down', timestamp: new Date().toISOString() });
+  }
 });
 
 // ── Serve React client in production ──

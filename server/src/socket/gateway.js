@@ -1,16 +1,27 @@
 const jwt = require('jsonwebtoken');
-const Message = require('../models/Message');
+const { ObjectId } = require('mongoose').Types;
+const LogicalMessage = require('../models/LogicalMessage');
+const MessageEnvelope = require('../models/MessageEnvelope');
+const Counter = require('../models/Counter');
 const User = require('../models/User');
+const { runInTransaction } = require('../utils/transaction');
 
 /**
  * Socket.io Gateway
  *
  * Responsibilities:
- * - JWT authentication on handshake
+ * - JWT authentication on handshake (supports JWT_SECRET_PREVIOUS rotation)
  * - userId <-> socketId connection registry
  * - Real-time message routing (online relay or offline persist)
+ * - Persist-then-relay: messages are committed to Mongo BEFORE the recipient
+ *   is notified, and msg_sent is only emitted after a durable write
  * - Flush queued messages on reconnect
  * - Broadcast online/offline user status
+ *
+ * Phase 0 note: the send path creates one LogicalMessage (with a monotonic,
+ * per-conversation seq) and one MessageEnvelope (recipientDeviceId = null,
+ * senderDeviceId = 'legacy'). Device fan-out lands in Phase 2/5; the ordering
+ * and dedup primitives are live from Phase 0.
  */
 
 // In-memory connection registry: Map<userId, socketId>
@@ -24,11 +35,20 @@ function getOnlineUsers() {
 }
 
 /**
+ * Canonical conversation key: sorted `${min(senderId,recipientId)}:${max(...)}`
+ */
+function conversationKey(a, b) {
+  const [x, y] = [String(a), String(b)].sort();
+  return `${x}:${y}`;
+}
+
+/**
  * Initialize Socket.io gateway on the given io instance
  */
 function initializeGateway(io) {
   // ── Authentication middleware ──
-  // Verify JWT before allowing WebSocket connection
+  // Verify JWT before allowing WebSocket connection. Accepts the current or
+  // the previous (rotation) secret.
   io.use((socket, next) => {
     const token = socket.handshake.auth.token;
 
@@ -36,53 +56,37 @@ function initializeGateway(io) {
       return next(new Error('Authentication required.'));
     }
 
+    let decoded = null;
     try {
-      const decoded = jwt.verify(token, process.env.JWT_SECRET);
-      socket.userId = decoded.userId;
-      socket.username = decoded.username;
-      next();
-    } catch (error) {
-      return next(new Error('Invalid or expired token.'));
+      decoded = jwt.verify(token, process.env.JWT_SECRET);
+    } catch (err) {
+      if (process.env.JWT_SECRET_PREVIOUS) {
+        try {
+          decoded = jwt.verify(token, process.env.JWT_SECRET_PREVIOUS);
+        } catch (prevErr) {
+          return next(new Error('Invalid or expired token.'));
+        }
+      } else {
+        return next(new Error('Invalid or expired token.'));
+      }
     }
+
+    socket.userId = decoded.userId;
+    socket.username = decoded.username;
+    next();
   });
 
-  io.on('connection', async (socket) => {
+  io.on('connection', (socket) => {
     const { userId, username } = socket;
     console.log(`🟢 Connected: ${username} (${userId})`);
 
     // ── Register connection ──
     connectionRegistry.set(userId, socket.id);
 
-    // Update last seen
-    await User.findByIdAndUpdate(userId, { lastSeenAt: new Date() }).catch(() => {});
-
     // Broadcast updated online users to all clients
     io.emit('users_online', getOnlineUsers());
 
-    // ── Flush queued messages on connect ──
-    try {
-      const queuedMessages = await Message.find({
-        recipientId: userId,
-        status: 'QUEUED',
-      }).sort({ createdAt: 1 }).lean();
-
-      if (queuedMessages.length > 0) {
-        for (const msg of queuedMessages) {
-          socket.emit('receive_message', {
-            senderId: msg.senderId.toString(),
-            messageId: msg.messageId,
-            ciphertext: msg.ciphertext,
-            iv: msg.iv,
-            createdAt: msg.createdAt,
-          });
-        }
-        console.log(`📨 Flushed ${queuedMessages.length} queued messages to ${username}`);
-      }
-    } catch (error) {
-      console.error('Flush error:', error);
-    }
-
-    // ── send_message handler ──
+    // ── send_message handler (registered FIRST so emits are never missed) ──
     socket.on('send_message', async (data) => {
       try {
         const { recipientId, messageId, ciphertext, iv } = data;
@@ -93,54 +97,74 @@ function initializeGateway(io) {
           });
         }
 
-        // Check for duplicate messageId (replay protection)
-        const existing = await Message.findOne({ messageId });
-        if (existing) {
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(messageId)) {
           return socket.emit('error_message', {
-            error: 'Duplicate messageId. Message already processed.',
-            messageId,
+            error: 'Invalid messageId format. Expected a UUIDv4.',
           });
         }
 
-        const recipientSocketId = connectionRegistry.get(recipientId);
+        const conversationId = conversationKey(userId, recipientId);
+        const envelopeId = `${messageId}:legacy`; // recipientDeviceId becomes real in Phase 2/5
 
+        // ── Persist-then-relay: durable write first, notify after ──
+        const { seq, alreadyExisting } = await runInTransaction(async (session) => {
+          const existing = await LogicalMessage.findById(messageId).session(session);
+          if (existing) {
+            return { seq: existing.seq, alreadyExisting: true };
+          }
+
+          // Allocate a monotonic per-conversation sequence number (atomic $inc).
+          const counter = await Counter.findByIdAndUpdate(
+            conversationId,
+            { $inc: { value: 1 } },
+            { session, new: true, upsert: true, setDefaultsOnInsert: true }
+          );
+          const seq = counter.value;
+
+          await LogicalMessage.create(
+            [{ _id: messageId, conversationId, senderId: userId, recipientId, seq }],
+            { session }
+          );
+
+          // Phase 0: one envelope per logical message.
+          await MessageEnvelope.create(
+            [{
+              _id: envelopeId,
+              messageId,
+              conversationId,
+              senderId: userId,
+              recipientId,
+              senderDeviceId: 'legacy',
+              recipientDeviceId: null,
+              ciphertext,
+              iv,
+              kdfVersion: 0,
+              status: 'QUEUED',
+            }],
+            { session }
+          );
+
+          return { seq };
+        });
+
+        // ── Relay only AFTER durable write ──
+        const recipientSocketId = connectionRegistry.get(recipientId);
         if (recipientSocketId) {
-          // ── Recipient ONLINE → relay in real-time ──
           io.to(recipientSocketId).emit('receive_message', {
-            senderId: userId,
             messageId,
+            seq,
+            envelopeId,
+            senderId: userId,
+            senderDeviceId: 'legacy',
             ciphertext,
             iv,
+            kdfVersion: 0,
             createdAt: new Date(),
           });
-
-          // Also persist to DB (for history and reliability)
-          await Message.create({
-            messageId,
-            senderId: userId,
-            recipientId,
-            ciphertext,
-            iv,
-            status: 'QUEUED', // Will be marked DELIVERED when recipient ACKs
-          });
-
-          console.log(`💬 ${username} → ${recipientId} (online relay)`);
-        } else {
-          // ── Recipient OFFLINE → store for later ──
-          await Message.create({
-            messageId,
-            senderId: userId,
-            recipientId,
-            ciphertext,
-            iv,
-            status: 'QUEUED',
-          });
-
-          console.log(`📦 ${username} → ${recipientId} (queued for offline)`);
         }
 
-        // Confirm to sender that message was accepted
-        socket.emit('msg_sent', { messageId });
+        // Confirm to sender that message was durably accepted
+        socket.emit('msg_sent', { messageId, seq, alreadyExisting, envelopeId });
       } catch (error) {
         console.error('send_message error:', error);
         socket.emit('error_message', { error: 'Failed to send message.' });
@@ -148,24 +172,29 @@ function initializeGateway(io) {
     });
 
     // ── msg_ack handler ──
-    // Recipient confirms they received and decrypted a message
+    // Recipient confirms they received and decrypted an envelope.
     socket.on('msg_ack', async (data) => {
       try {
         const { messageId } = data;
-
         if (!messageId) return;
 
-        const message = await Message.findOneAndUpdate(
-          { messageId, recipientId: userId, status: 'QUEUED' },
-          { status: 'DELIVERED' },
+        // Phase 0 envelope id for this recipient is `${messageId}:legacy`.
+        const envelopeId = `${messageId}:legacy`;
+
+        const envelope = await MessageEnvelope.findOneAndUpdate(
+          { _id: envelopeId, messageId, status: 'QUEUED' },
+          { status: 'DELIVERED', deliveredAt: new Date() },
           { new: true }
         );
 
-        if (message) {
+        if (envelope) {
           // Notify sender that the message was delivered
-          const senderSocketId = connectionRegistry.get(message.senderId.toString());
-          if (senderSocketId) {
-            io.to(senderSocketId).emit('msg_delivered', { messageId });
+          const logical = await LogicalMessage.findById(messageId).lean();
+          if (logical) {
+            const senderSocketId = connectionRegistry.get(logical.senderId.toString());
+            if (senderSocketId) {
+              io.to(senderSocketId).emit('msg_delivered', { messageId, envelopeId });
+            }
           }
         }
       } catch (error) {
@@ -196,12 +225,50 @@ function initializeGateway(io) {
 
       connectionRegistry.delete(userId);
 
-      // Update last seen
+      // Update last seen (best-effort; connection may already be tearing down)
       await User.findByIdAndUpdate(userId, { lastSeenAt: new Date() }).catch(() => {});
 
       // Broadcast updated online users
       io.emit('users_online', getOnlineUsers());
     });
+
+    // ── Flush queued messages on connect (fire-and-forget, AFTER handlers) ──
+    (async () => {
+      try {
+        const queuedEnvelopes = await MessageEnvelope.find({
+          recipientId: userId,
+          status: 'QUEUED',
+        })
+          .sort({ createdAt: 1, _id: 1 })
+          .lean();
+
+        if (queuedEnvelopes.length > 0) {
+          const messageIds = queuedEnvelopes.map((e) => e.messageId);
+          const logicals = await LogicalMessage.find({ _id: { $in: messageIds } })
+            .lean();
+
+          const logicalById = new Map(logicals.map((m) => [m._id, m]));
+
+          for (const env of queuedEnvelopes) {
+            const logical = logicalById.get(env.messageId) || {};
+            socket.emit('receive_message', {
+              messageId: env.messageId,
+              seq: logical.seq,
+              envelopeId: env._id,
+              senderId: logical.senderId ? logical.senderId.toString() : userId,
+              senderDeviceId: env.senderDeviceId,
+              ciphertext: env.ciphertext,
+              iv: env.iv,
+              kdfVersion: env.kdfVersion,
+              createdAt: env.createdAt,
+            });
+          }
+          console.log(`📨 Flushed ${queuedEnvelopes.length} queued messages to ${username}`);
+        }
+      } catch (error) {
+        console.error('Flush error:', error);
+      }
+    })();
   });
 }
 
