@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const authenticate = require('../middleware/authenticate');
 const User = require('../models/User');
+const { runInTransaction } = require('../utils/transaction');
 
 /**
  * GET /api/users/search?q=<username>
@@ -94,6 +95,10 @@ router.get('/requests', authenticate, async (req, res) => {
 /**
  * POST /api/users/request/:targetUserId
  * Send a friend request to another user.
+ *
+ * Atomic: both the sender's and target's friends lists are mutated inside a
+ * single multi-document transaction. If either save fails, the whole operation
+ * rolls back — no orphaned one-sided requests.
  */
 router.post('/request/:targetUserId', authenticate, async (req, res) => {
   try {
@@ -104,31 +109,47 @@ router.post('/request/:targetUserId', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Cannot send friend request to yourself.' });
     }
 
-    const [sender, target] = await Promise.all([
-      User.findById(senderId),
-      User.findById(targetUserId),
-    ]);
+    await runInTransaction(async (session) => {
+      const [sender, target] = await Promise.all([
+        User.findById(senderId).session(session),
+        User.findById(targetUserId).session(session),
+      ]);
 
-    if (!target) return res.status(404).json({ error: 'User not found.' });
+      if (!target) {
+        const err = new Error('User not found.');
+        err.status = 404;
+        throw err;
+      }
 
-    // Check if already friends or request already sent
-    const alreadyExists = sender.friends.some(
-      (f) => f.userId.toString() === targetUserId
-    );
-    if (alreadyExists) {
-      return res.status(409).json({ error: 'Friend request already sent or already friends.' });
-    }
+      // Check if already friends or request already sent
+      const alreadyExists = sender.friends.some(
+        (f) => f.userId.toString() === targetUserId
+      );
+      if (alreadyExists) {
+        const err = new Error('Friend request already sent or already friends.');
+        err.status = 409;
+        throw err;
+      }
 
-    // Add to sender's friends list as initiator+pending
-    sender.friends.push({ userId: targetUserId, status: 'pending', initiator: true });
-    await sender.save();
+      // Add to sender's friends list as initiator+pending
+      sender.friends.push({ userId: targetUserId, status: 'pending', initiator: true });
 
-    // Add to target's friends list as non-initiator+pending
-    target.friends.push({ userId: senderId, status: 'pending', initiator: false });
-    await target.save();
+      // Add to target's friends list as non-initiator+pending
+      target.friends.push({ userId: senderId, status: 'pending', initiator: false });
+
+      // Serialize saves on the same session — concurrent writes to one session
+      // can desync MongoDB's transaction number (auth.test passes because it
+      // runs sequentially; concurrent requests here hit "transaction number
+      // does not match any in-progress transactions").
+      await sender.save({ session });
+      await target.save({ session });
+    });
 
     res.json({ message: 'Friend request sent.' });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('Send request error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }
@@ -137,34 +158,49 @@ router.post('/request/:targetUserId', authenticate, async (req, res) => {
 /**
  * POST /api/users/accept/:requesterId
  * Accept a pending friend request from requesterId.
+ *
+ * Atomic: both sides are updated inside one transaction.
  */
 router.post('/accept/:requesterId', authenticate, async (req, res) => {
   try {
     const myId = req.user.userId;
     const { requesterId } = req.params;
 
-    const [me, requester] = await Promise.all([
-      User.findById(myId),
-      User.findById(requesterId),
-    ]);
+    await runInTransaction(async (session) => {
+      const [me, requester] = await Promise.all([
+        User.findById(myId).session(session),
+        User.findById(requesterId).session(session),
+      ]);
 
-    if (!requester) return res.status(404).json({ error: 'User not found.' });
+      if (!requester) {
+        const err = new Error('User not found.');
+        err.status = 404;
+        throw err;
+      }
 
-    // Update status on both sides
-    const myEntry = me.friends.find((f) => f.userId.toString() === requesterId);
-    const theirEntry = requester.friends.find((f) => f.userId.toString() === myId);
+      // Update status on both sides
+      const myEntry = me.friends.find((f) => f.userId.toString() === requesterId);
+      const theirEntry = requester.friends.find((f) => f.userId.toString() === myId);
 
-    if (!myEntry || myEntry.status !== 'pending') {
-      return res.status(404).json({ error: 'Friend request not found.' });
-    }
+      if (!myEntry || myEntry.status !== 'pending') {
+        const err = new Error('Friend request not found.');
+        err.status = 404;
+        throw err;
+      }
 
-    myEntry.status = 'accepted';
-    if (theirEntry) theirEntry.status = 'accepted';
+      myEntry.status = 'accepted';
+      if (theirEntry) theirEntry.status = 'accepted';
 
-    await Promise.all([me.save(), requester.save()]);
+      // Serialize saves on the same transaction session (see request handler).
+      await me.save({ session });
+      await requester.save({ session });
+    });
 
     res.json({ message: 'Friend request accepted.' });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('Accept request error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }
@@ -173,28 +209,35 @@ router.post('/accept/:requesterId', authenticate, async (req, res) => {
 /**
  * DELETE /api/users/request/:targetUserId
  * Reject or cancel a friend request.
+ *
+ * Atomic: both sides are updated inside one transaction.
  */
 router.delete('/request/:targetUserId', authenticate, async (req, res) => {
   try {
     const myId = req.user.userId;
     const { targetUserId } = req.params;
 
-    const [me, other] = await Promise.all([
-      User.findById(myId),
-      User.findById(targetUserId),
-    ]);
+    await runInTransaction(async (session) => {
+      const [me, other] = await Promise.all([
+        User.findById(myId).session(session),
+        User.findById(targetUserId).session(session),
+      ]);
 
-    if (me) {
-      me.friends = me.friends.filter((f) => f.userId.toString() !== targetUserId);
-      await me.save();
-    }
-    if (other) {
-      other.friends = other.friends.filter((f) => f.userId.toString() !== myId);
-      await other.save();
-    }
+      if (me) {
+        me.friends = me.friends.filter((f) => f.userId.toString() !== targetUserId);
+        await me.save({ session });
+      }
+      if (other) {
+        other.friends = other.friends.filter((f) => f.userId.toString() !== myId);
+        await other.save({ session });
+      }
+    });
 
     res.json({ message: 'Request removed.' });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('Remove request error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }
@@ -203,6 +246,8 @@ router.delete('/request/:targetUserId', authenticate, async (req, res) => {
 /**
  * DELETE /api/users/friend/:friendId
  * Remove an accepted friend from both sides (unilateral unfriend).
+ *
+ * Atomic: both sides are updated inside one transaction.
  */
 router.delete('/friend/:friendId', authenticate, async (req, res) => {
   try {
@@ -213,23 +258,32 @@ router.delete('/friend/:friendId', authenticate, async (req, res) => {
       return res.status(400).json({ error: 'Cannot remove yourself.' });
     }
 
-    const [me, other] = await Promise.all([
-      User.findById(myId),
-      User.findById(friendId),
-    ]);
+    await runInTransaction(async (session) => {
+      const [me, other] = await Promise.all([
+        User.findById(myId).session(session),
+        User.findById(friendId).session(session),
+      ]);
 
-    if (!me) return res.status(404).json({ error: 'User not found.' });
+      if (!me) {
+        const err = new Error('User not found.');
+        err.status = 404;
+        throw err;
+      }
 
-    me.friends = me.friends.filter((f) => f.userId.toString() !== friendId);
-    await me.save();
+      me.friends = me.friends.filter((f) => f.userId.toString() !== friendId);
+      await me.save({ session });
 
-    if (other) {
-      other.friends = other.friends.filter((f) => f.userId.toString() !== myId);
-      await other.save();
-    }
+      if (other) {
+        other.friends = other.friends.filter((f) => f.userId.toString() !== myId);
+        await other.save({ session });
+      }
+    });
 
     res.json({ message: 'Friend removed.' });
   } catch (error) {
+    if (error.status) {
+      return res.status(error.status).json({ error: error.message });
+    }
     console.error('Remove friend error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }

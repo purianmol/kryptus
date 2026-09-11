@@ -32,6 +32,9 @@ const UserSchema = new Schema({
   ],
 });
 
+// Multikey index for friendship lookups by peer.
+UserSchema.index({ 'friends.userId': 1 });
+
 // Never return passwordHash in queries by default
 UserSchema.methods.toJSON = function () {
   const user = this.toObject();
