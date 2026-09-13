@@ -131,7 +131,11 @@ router.post('/login', async (req, res) => {
 
 /**
  * POST /api/auth/refresh
- * Rotate access JWT against a valid Session
+ * Rotate the access JWT AND the refresh token against a valid Session.
+ *
+ * Rotation: each refresh issues a new refresh token and stores its hash,
+ * invalidating the presented one. Reuse of a rotated (revoked) token is treated
+ * as theft: all of the user's sessions are revoked.
  */
 router.post('/refresh', async (req, res) => {
   try {
@@ -146,13 +150,32 @@ router.post('/refresh', async (req, res) => {
       .update(refreshToken)
       .digest('hex');
 
-    const session = await Session.findOne({
+    // Find by current hash OR previous (rotated) hash.
+    // - Matching current hash → normal rotation.
+    // - Matching previous hash → the OLD token is being reused → theft.
+    let session = await Session.findOne({
       refreshTokenHash,
       revoked: false,
       expiresAt: { $gt: new Date() },
     });
 
     if (!session) {
+      const reused = await Session.findOne({
+        previousRefreshTokenHash: refreshTokenHash,
+        revoked: false,
+        expiresAt: { $gt: new Date() },
+      });
+
+      if (reused) {
+        // Rotated-token reuse → revoke the whole session family.
+        await Session.updateMany(
+          { userId: reused.userId, revoked: false },
+          { $set: { revoked: true, revokedReason: 'token_reuse' } }
+        );
+        console.warn('🛑 Refresh token reuse detected — all sessions revoked for user:', reused.userId);
+        return res.status(401).json({ error: 'Invalid or expired refresh token.' });
+      }
+
       return res.status(401).json({ error: 'Invalid or expired refresh token.' });
     }
 
@@ -161,10 +184,24 @@ router.post('/refresh', async (req, res) => {
       return res.status(401).json({ error: 'User not found.' });
     }
 
+    // ── Rotate: issue a new refresh token, store its hash, and keep the
+    //    old hash in previousRefreshTokenHash for reuse detection ──
+    const newRefreshToken = crypto.randomBytes(64).toString('hex');
+    const newRefreshTokenHash = crypto
+      .createHash('sha256')
+      .update(newRefreshToken)
+      .digest('hex');
+
+    session.previousRefreshTokenHash = session.refreshTokenHash;
+    session.refreshTokenHash = newRefreshTokenHash;
+    session.issuedAt = new Date();
+    await session.save();
+
     const accessToken = generateAccessToken(user);
 
     res.json({
       accessToken,
+      refreshToken: newRefreshToken,
       user: user.toJSON(),
     });
   } catch (error) {
@@ -192,7 +229,7 @@ router.post('/logout', async (req, res) => {
 
     const session = await Session.findOneAndUpdate(
       { refreshTokenHash },
-      { revoked: true }
+      { revoked: true, revokedReason: 'logout' }
     );
 
     if (!session) {

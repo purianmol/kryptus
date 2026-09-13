@@ -12,6 +12,11 @@ const SessionSchema = new Schema({
     type: String,
     required: true,
   },
+  // Holds the previous refresh-token hash so a reused (rotated) token can be
+  // recognized as theft. Rotated tokens are matched against this field.
+  previousRefreshTokenHash: {
+    type: String,
+  },
   deviceId: {
     type: String,
   },
@@ -30,8 +35,15 @@ const SessionSchema = new Schema({
     type: Boolean,
     default: false,
   },
+  revokedReason: {
+    type: String, // 'logout' | 'token_reuse'
+  },
 });
 
+// Lookup by refresh token hash — the hot path for refresh/logout.
+SessionSchema.index({ refreshTokenHash: 1, revoked: 1 });
+// Session listing / takeover revocation by user.
+SessionSchema.index({ userId: 1, revoked: 1 });
 // TTL index — MongoDB automatically purges expired session documents
 SessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
