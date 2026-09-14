@@ -10,13 +10,9 @@ import SafetyNumber from '../components/SafetyNumber';
 import AddFriendPanel from '../components/AddFriendPanel';
 import KeyRestoreModal from '../components/KeyRestoreModal';
 
-// Simple UUID generator
+// UUIDv4 from the Web Crypto API — cryptographically random (replaces Math.random-based generator)
 function generateId() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === 'x' ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
+  return crypto.randomUUID();
 }
 
 export default function Chat() {
@@ -96,7 +92,7 @@ export default function Chat() {
   // Listen for incoming messages
   useEffect(() => {
     const unsubscribe = onMessage(async (data) => {
-      const { senderId, messageId, ciphertext, iv, createdAt } = data;
+      const { senderId, messageId, ciphertext, iv, createdAt, seq } = data;
 
       // Establish session if needed (for decryption)
       await establishSession(senderId);
@@ -111,12 +107,18 @@ export default function Chat() {
         timestamp: createdAt || new Date().toISOString(),
         status: 'received',
         failed: !plaintext,
+        seq,
       };
 
-      setConversations((prev) => ({
-        ...prev,
-        [senderId]: [...(prev[senderId] || []), message],
-      }));
+      // Dedup: skip if this logical messageId was already applied.
+      setConversations((prev) => {
+        const existing = prev[senderId] || [];
+        if (existing.some((m) => m.id === messageId)) return prev;
+        return {
+          ...prev,
+          [senderId]: [...existing, message],
+        };
+      });
 
       // Update unread count if not in active conversation
       setUnreadCounts((prev) => {
@@ -182,20 +184,26 @@ export default function Chat() {
             await establishSession(msg.senderId);
             const plaintext = await decrypt(msg.senderId, msg.ciphertext, msg.iv);
 
-            setConversations((prev) => ({
-              ...prev,
-              [msg.senderId]: [
-                ...(prev[msg.senderId] || []),
-                {
-                  id: msg.messageId,
-                  senderId: msg.senderId,
-                  text: plaintext || '🔒 Unable to decrypt',
-                  timestamp: msg.createdAt,
-                  status: 'received',
-                  failed: !plaintext,
-                },
-              ],
-            }));
+            // Dedup: skip if this logical messageId was already applied.
+            setConversations((prev) => {
+              const existing = prev[msg.senderId] || [];
+              if (existing.some((m) => m.id === msg.messageId)) return prev;
+              return {
+                ...prev,
+                [msg.senderId]: [
+                  ...existing,
+                  {
+                    id: msg.messageId,
+                    senderId: msg.senderId,
+                    text: plaintext || '🔒 Unable to decrypt',
+                    timestamp: msg.createdAt,
+                    status: 'received',
+                    failed: !plaintext,
+                    seq: msg.seq,
+                  },
+                ],
+              };
+            });
 
             ackMessage(msg.messageId);
           }
@@ -235,6 +243,7 @@ export default function Chat() {
               timestamp: msg.createdAt,
               status: msg.senderId === user._id ? 'delivered' : 'received',
               decryptionFailed: !plaintext,
+              seq: msg.seq,
             });
           }
 
@@ -245,9 +254,12 @@ export default function Chat() {
             for (const msg of existing) mergedMap.set(msg.id, msg);
             for (const msg of decryptedMessages) mergedMap.set(msg.id, msg);
 
-            const mergedList = Array.from(mergedMap.values()).sort(
-              (a, b) => new Date(a.timestamp) - new Date(b.timestamp)
-            );
+            // Order by (seq, createdAt): seq is the server-side monotonic
+            // per-conversation order; createdAt is the tiebreak for legacy rows.
+            const mergedList = Array.from(mergedMap.values()).sort((a, b) => {
+              if (a.seq != null && b.seq != null && a.seq !== b.seq) return a.seq - b.seq;
+              return new Date(a.timestamp) - new Date(b.timestamp);
+            });
 
             return { ...prev, [contact._id]: mergedList };
           });

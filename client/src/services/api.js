@@ -74,6 +74,11 @@ class ApiService {
       const data = await response.json();
       this.accessToken = data.accessToken;
       localStorage.setItem('accessToken', data.accessToken);
+      // Refresh tokens are rotated on every refresh — persist the new one.
+      if (data.refreshToken) {
+        this.refreshToken = data.refreshToken;
+        localStorage.setItem('refreshToken', data.refreshToken);
+      }
       return true;
     } catch {
       this.clearTokens();
