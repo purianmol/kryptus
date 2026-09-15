@@ -1,21 +1,25 @@
 const request = require('supertest');
 const mongoose = require('mongoose');
-const { MongoMemoryServer } = require('mongodb-memory-server');
 const { app, server } = require('../src/index');
+const { startReplSetMongo, stopMongo, getUri } = require('./setup/mongo');
 
 let mongoServer;
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
-  const uri = mongoServer.getUri();
-  
-  // Connect Mongoose to the memory server
-  await mongoose.connect(uri);
+  const uri = await startReplSetMongo();
+
+  // The server connects at require-time via src/index.js's connectDB with
+  // process.env.MONGO_URI. Point it at the in-memory replica set before the
+  // app is imported... but src/index.js is already imported at the top.
+  // Instead we reconnect mongoose to the memory server here.
+  process.env.MONGO_URI = uri;
+  await mongoose.disconnect();
+  await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
 });
 
 afterAll(async () => {
   await mongoose.disconnect();
-  await mongoServer.stop();
+  await stopMongo();
   server.close();
 });
 
@@ -71,7 +75,7 @@ describe('Auth API', () => {
       });
     });
 
-    it('should login with correct credentials', async () => {
+    it('should login successfully', async () => {
       const res = await request(app)
         .post('/api/auth/login')
         .send({
@@ -95,6 +99,83 @@ describe('Auth API', () => {
 
       expect(res.statusCode).toBe(401);
       expect(res.body).toHaveProperty('error', 'Invalid credentials.');
+    });
+  });
+
+  describe('POST /api/auth/refresh — rotation & reuse detection', () => {
+    let tokens;
+
+    beforeEach(async () => {
+      const reg = await request(app).post('/api/auth/register').send({
+        username: 'refreshuser',
+        password: 'Password123!',
+      });
+      tokens = reg.body;
+    });
+
+    it('rotates the refresh token on each refresh', async () => {
+      const res1 = await request(app).post('/api/auth/refresh').send({
+        refreshToken: tokens.refreshToken,
+      });
+      expect(res1.statusCode).toBe(200);
+      expect(res1.body).toHaveProperty('refreshToken');
+      expect(res1.body.refreshToken).not.toBe(tokens.refreshToken);
+
+      // The new token must work; the old one must be rejected.
+      const res2 = await request(app).post('/api/auth/refresh').send({
+        refreshToken: res1.body.refreshToken,
+      });
+      expect(res2.statusCode).toBe(200);
+
+      // Reusing the very first token → 401 (rotation invalidated it).
+      const res3 = await request(app).post('/api/auth/refresh').send({
+        refreshToken: tokens.refreshToken,
+      });
+      expect(res3.statusCode).toBe(401);
+    });
+
+    it('revokes all sessions when a rotated token is reused', async () => {
+      // Issue a second session for the same user.
+      const login = await request(app).post('/api/auth/login').send({
+        username: 'refreshuser',
+        password: 'Password123!',
+      });
+      const secondSessionToken = login.body.refreshToken;
+
+      // Rotate the first token once, then reuse the ORIGINAL (already-rotated) token.
+      await request(app).post('/api/auth/refresh').send({
+        refreshToken: tokens.refreshToken,
+      });
+      // Reuse triggers theft detection → all sessions revoked.
+      await request(app).post('/api/auth/refresh').send({
+        refreshToken: tokens.refreshToken,
+      });
+
+      // The second session's token must now be rejected too.
+      const res = await request(app).post('/api/auth/refresh').send({
+        refreshToken: secondSessionToken,
+      });
+      expect(res.statusCode).toBe(401);
+    });
+  });
+
+  describe('POST /api/auth/logout', () => {
+    it('revokes the session', async () => {
+      const reg = await request(app).post('/api/auth/register').send({
+        username: 'logoutuser',
+        password: 'Password123!',
+      });
+
+      const res = await request(app).post('/api/auth/logout').send({
+        refreshToken: reg.body.refreshToken,
+      });
+      expect(res.statusCode).toBe(200);
+
+      // The revoked token must no longer refresh.
+      const refreshRes = await request(app).post('/api/auth/refresh').send({
+        refreshToken: reg.body.refreshToken,
+      });
+      expect(refreshRes.statusCode).toBe(401);
     });
   });
 });
