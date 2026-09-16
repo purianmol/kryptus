@@ -44,7 +44,7 @@ Most messaging backends have full access to every message ever sent. **Kryptus i
 | 2 | **Integrity** — Tampered ciphertext is rejected | Poly1305 MAC verification on every decrypt |
 | 3 | **Real-time delivery** — Messages arrive instantly when online | Socket.io WebSocket transport |
 | 4 | **Store-and-forward** — Offline users receive messages on reconnect | MongoDB queue (QUEUED → DELIVERED state) |
-| 5 | **Cross-device sync** — Full encrypted history restored on new devices | 365-day TTL index on Messages collection |
+| 5 | **Cross-device sync** — Full encrypted history restored on new devices | 365-day TTL index on message rows |
 
 ---
 
@@ -303,25 +303,35 @@ kryptus/
 │   ├── src/
 │   │   ├── index.js                     # Server entry — Express + Socket.io init
 │   │   ├── config/
-│   │   │   └── db.js                    # Mongoose connection with retry logic
+│   │   │   ├── db.js                    # Mongoose connection with retry logic
+│   │   │   └── env.js                   # Fail-fast env validation (JWT secret, replica-set URI)
 │   │   ├── models/
 │   │   │   ├── User.js                  # User schema (username, passwordHash, friends)
-│   │   │   ├── Session.js               # Refresh token sessions (TTL-indexed)
+│   │   │   ├── Session.js               # Refresh-token sessions (rotation + reuse detection, TTL)
 │   │   │   ├── PublicKeyBundle.js       # Public key bundles (identity + pre-keys)
-│   │   │   └── Message.js               # Ciphertext store (QUEUED → DELIVERED)
+│   │   │   ├── LogicalMessage.js        # One row per message, per-conversation seq ordering
+│   │   │   ├── MessageEnvelope.js       # Per-device ciphertext (QUEUED → DELIVERED)
+│   │   │   └── Counter.js               # Monotonic per-conversation sequence allocation
 │   │   ├── routes/
-│   │   │   ├── auth.js                  # Register, login, refresh, logout
-│   │   │   ├── keys.js                  # Key bundle upload / fetch / backup
-│   │   │   ├── messages.js              # Pending fetch, history, ACK
-│   │   │   └── users.js                 # User search, friend requests, unfriend
+│   │   │   ├── auth.js                  # Register, login, refresh (rotation), logout
+│   │   │   ├── keys.js                  # Key bundle upload (validated) / fetch / backup
+│   │   │   ├── messages.js              # Pending fetch, history (seq-ordered), ACK
+│   │   │   └── users.js                 # User search, friend requests (transactional), unfriend
 │   │   ├── middleware/
-│   │   │   ├── authenticate.js          # JWT verification middleware
+│   │   │   ├── authenticate.js          # JWT verification middleware (rotation-aware)
 │   │   │   └── rateLimit.js             # express-rate-limit configs
-│   │   └── socket/
-│   │       └── gateway.js               # Socket.io event handlers + connection registry
+│   │   ├── socket/
+│   │   │   └── gateway.js               # Socket.io handlers + connection registry + persist-then-relay
+│   │   └── utils/
+│   │       └── transaction.js           # runInTransaction (multi-document, replica-set required)
 │   ├── tests/
-│   │   ├── auth.test.js                 # Auth endpoint tests
-│   │   └── socket.test.js               # Socket integration tests
+│   │   ├── global-setup.js              # Shared MongoMemoryReplSet (replica-set tests)
+│   │   ├── auth.test.js                 # Auth + refresh rotation/reuse-theft
+│   │   ├── users.test.js                # Atomic friendship ops
+│   │   ├── keys.test.js                 # Key upload validation + OTP atomic consume
+│   │   ├── messages.test.js             # Ordering, dedup, socket send/ack/flush
+│   │   ├── ratelimit.test.js            # Rate-limit behavior
+│   │   └── helpers/                    # Socket.io client test helper
 │   ├── .env.example                     # Environment variable template
 │   └── package.json
 │
@@ -380,13 +390,17 @@ kryptus/
 ```javascript
 {
   userId:           ObjectId,  // ref → User
-  refreshTokenHash: String,    // Argon2id hash of the opaque refresh token
+  refreshTokenHash: String,    // SHA-256 hash of the current opaque refresh token
+  previousRefreshTokenHash: String, // prior token hash — reuse detection (rotation)
   deviceId:         String,    // optional device fingerprint
   issuedAt:         Date,
   expiresAt:        Date,      // TTL-indexed — auto-purges expired sessions
   revoked:          Boolean,
+  revokedReason:    String,    // 'logout' | 'token_reuse'
 }
 ```
+
+> **Refresh-token rotation:** every `/api/auth/refresh` issues a *new* refresh token and stores the previous hash. Reusing a rotated token revokes **all** of the user's sessions (token-theft response).
 
 ### PublicKeyBundle
 ```javascript
@@ -412,16 +426,34 @@ kryptus/
 }
 ```
 
-### Message (Ciphertext Store)
+### LogicalMessage — one per user-visible message
 ```javascript
 {
-  messageId:   String,      // client-generated UUID (replay protection)
-  senderId:    ObjectId,    // ref → User
-  recipientId: ObjectId,    // ref → User
-  ciphertext:  String,      // base64 encrypted payload ← SERVER CANNOT READ THIS
-  iv:          String,      // base64 nonce (24 bytes, unique per message)
-  status:      String,      // 'QUEUED' | 'DELIVERED'
-  createdAt:   Date,        // TTL-indexed, expires after 365 days
+  _id:           String,      // client-generated UUIDv4 (crypto.randomUUID; replay protection)
+  conversationId:String,      // sorted `${min(senderId,recipientId)}:${max(...)}`
+  senderId:      ObjectId,    // ref → User
+  recipientId:   ObjectId,    // ref → User
+  seq:           Number,      // strictly monotonic per conversation (Counter-allocated)
+  createdAt:     Date,        // TTL-indexed, expires after 365 days
+}
+```
+
+### MessageEnvelope — one ciphertext per (message, recipient device)
+```javascript
+{
+  _id:             String,   // envelopeId = `${messageId}:${recipientDeviceId}` (dedup key)
+  messageId:       String,   // ref → LogicalMessage
+  conversationId:  String,
+  senderId:        ObjectId, // ref → User
+  recipientId:     ObjectId, // ref → User
+  senderDeviceId:  String,   // 'legacy' until Phase 2 (per-device keys)
+  recipientDeviceId: String, // null until Phase 2
+  ciphertext:      String,   // base64 encrypted payload ← SERVER CANNOT READ THIS
+  iv:              String,   // base64 nonce (24 bytes, unique per message)
+  kdfVersion:      Number,   // 0 = identity ECDH (Phase 0), 1 = X3DH (Phase 4)
+  status:          String,   // 'QUEUED' | 'DELIVERED'
+  deliveredAt:     Date,
+  createdAt:       Date,     // TTL-indexed, expires after 365 days
 }
 ```
 
@@ -466,7 +498,7 @@ kryptus/
 |--------|----------|------|-------------|
 | `GET` | `/api/messages/pending` | JWT | Fetch undelivered queued messages |
 | `GET` | `/api/messages/history/:peerId` | JWT | Fetch full conversation history with a peer |
-| `POST` | `/api/messages/ack` | JWT | Bulk-acknowledge message receipt |
+| `POST` | `/api/messages/ack` | JWT | Bulk-acknowledge receipt (max 200 messageIds per call) |
 
 ---
 
@@ -476,8 +508,9 @@ kryptus/
 |-------|-----------|---------|---------| 
 | `auth` (handshake) | Client → Server | `{ token }` | JWT verification before connection |
 | `send_message` | Client → Server | `{ recipientId, messageId, ciphertext, iv }` | Submit encrypted message |
-| `receive_message` | Server → Client | `{ senderId, messageId, ciphertext, iv, createdAt }` | Deliver to recipient |
+| `receive_message` | Server → Client | `{ senderId, messageId, seq, envelopeId, ciphertext, iv, createdAt }` | Deliver to recipient (persisted before relay) |
 | `msg_ack` | Client → Server | `{ messageId }` | Recipient confirms receipt |
+| `msg_sent` | Server → Client | `{ messageId, seq, alreadyExisting, envelopeId }` | Confirm durable acceptance (emitted only after commit) |
 | `msg_delivered` | Server → Client | `{ messageId }` | Notify sender of delivery |
 | `msg_sent` | Server → Client | `{ messageId }` | Confirm server accepted message |
 | `users_online` | Server → Client | `[userId, ...]` | Broadcast current online user list |
@@ -492,14 +525,17 @@ kryptus/
 |---------|---------------|
 | **Zero-knowledge storage** | Only ciphertext + IV stored in MongoDB; server cannot decrypt |
 | **Password hashing** | Argon2id with auto-generated salt (memory-hard, timing-attack resistant) |
-| **Token architecture** | Short-lived JWT (15 min) + revocable refresh token backed by DB session |
-| **Replay protection** | Unique `messageId` per message with server-side dedup check |
-| **Rate limiting** | Per-IP limits: auth (5/min), key upload (10/min), general API (100/min) |
+| **Token architecture** | Short-lived JWT (15 min) + **rotated** refresh token backed by DB session; reuse detection revokes the session family |
+| **Replay protection** | Unique `messageId` (UUIDv4) per message with unique-index upsert dedup — exactly-once acceptance |
+| **Atomicity / ACID** | Friend-request/accept/unfriend and message-persist run inside **multi-document transactions** (requires a replica set) |
+| **Message ordering** | Monotonic per-conversation `seq` (Counter collection); history sorted by `(seq, createdAt)` |
+| **Rate limiting** | Per-IP limits: auth (20/15min), key upload (30/15min), general API (100/15min) |
+| **Startup validation** | Server refuses to start with a missing/weak/placeholder `JWT_SECRET`; production requires a replica-set Mongo URI |
 | **Transport security** | All traffic over WSS/HTTPS in production |
-| **CORS** | Strict origin enforcement; disabled in production (same-origin) |
+| **CORS** | Strict origin enforcement via `CLIENT_URL` allow-list |
 | **Tamper detection** | Poly1305 MAC on every message — any modification causes `secretbox.open()` to return `null` |
 | **Safety numbers** | Deterministic SHA-512 fingerprint for MITM detection |
-| **Key backup encryption** | Private key backup is AES-GCM encrypted with a key derived from the user's password (PBKDF2) before upload |
+| **Key backup encryption** | Private key backup is AES-GCM encrypted with a key derived from the user's password before upload |
 
 ---
 
@@ -509,7 +545,7 @@ kryptus/
 
 - **Node.js** ≥ 18.0
 - **npm** ≥ 9.0
-- **MongoDB** — Local instance or [MongoDB Atlas](https://www.mongodb.com/atlas) free tier
+- **MongoDB** — [MongoDB Atlas](https://www.mongodb.com/atlas) free tier (a **replica set**). Multi-document transactions, which friend-request acceptance and message persistence rely on, require a replica set — a standalone local `mongod` will reject them.
 
 ### Installation
 
@@ -550,8 +586,9 @@ Open `http://localhost:5173`.
 ```
 NODE_ENV=development
 PORT=5000
-MONGO_URI=mongodb+srv://...
-JWT_SECRET=<64-char random hex>
+MONGO_URI=mongodb+srv://...    # Atlas replica set (transactions required)
+JWT_SECRET=<64-char random hex> # required — server refuses to start without a strong secret
+JWT_SECRET_PREVIOUS=            # optional: previous secret during rotation
 JWT_EXPIRY=15m
 REFRESH_EXPIRY_DAYS=7
 CLIENT_URL=http://localhost:5173
@@ -609,12 +646,14 @@ Set the following environment variables on Render:
 ```
 NODE_ENV=production
 PORT=5000
-MONGO_URI=mongodb+srv://...
+MONGO_URI=mongodb+srv://...   # Must be a replica-set Atlas URI
 JWT_SECRET=<64-char random hex>
 JWT_EXPIRY=15m
 REFRESH_EXPIRY_DAYS=7
 CLIENT_URL=https://kryptus.vercel.app
 ```
+
+> ⚠️ **Production security:** the server **refuses to start** if `JWT_SECRET` is missing, shorter than 32 characters, or still the placeholder value. Rotate it via the command below before first deploy.
 
 **Build command:** `npm install`  
 **Start command:** `node src/index.js`
@@ -625,12 +664,14 @@ CLIENT_URL=https://kryptus.vercel.app
 node -e "console.log(require('crypto').randomBytes(64).toString('hex'))"
 ```
 
+To rotate a live secret: set `JWT_SECRET_PREVIOUS` to the current value, set `JWT_SECRET` to the new value, deploy, then remove `JWT_SECRET_PREVIOUS` after access tokens expire.
+
 ---
 
 ## Testing
 
 ```bash
-# Run backend unit + integration tests
+# Run backend unit + integration tests (spins up an in-memory MongoDB replica set)
 cd server
 npm test
 
@@ -638,7 +679,7 @@ npm test
 # 1. Open two browser windows (regular + incognito)
 # 2. Register two accounts and send messages
 # 3. Open DevTools → Network → WS frames — verify only ciphertext is transmitted
-# 4. Open MongoDB Compass → Messages collection — verify all content is opaque ciphertext
+# 4. Open MongoDB Compass → MessageEnvelope collection — verify all content is opaque ciphertext
 # 5. Compare safety numbers on both sides — they should match exactly
 ```
 

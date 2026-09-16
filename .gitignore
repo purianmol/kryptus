@@ -20,6 +20,9 @@ pnpm-debug.log*
 .DS_Store
 Thumbs.db
 
+# Specification workspace (intermediate analysis/plans/specs — kept out of the repo)
+workflow/
+
 # Editor
 .vscode/
 .idea/
