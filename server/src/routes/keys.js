@@ -3,6 +3,7 @@ const router = express.Router();
 const authenticate = require('../middleware/authenticate');
 const PublicKeyBundle = require('../models/PublicKeyBundle');
 const { keyUploadLimiter } = require('../middleware/rateLimit');
+const { validateKeyBundle, validateEncryptedBackup } = require('../utils/keyValidation');
 
 /**
  * POST /api/keys/upload
@@ -13,74 +14,9 @@ router.post('/upload', authenticate, keyUploadLimiter, async (req, res) => {
   try {
     const { identityKey, signedPreKey, oneTimePreKeys, encryptedPrivateKeyBackup } = req.body;
 
-    if (!identityKey || !signedPreKey || !oneTimePreKeys) {
-      return res.status(400).json({
-        error: 'identityKey, signedPreKey, and oneTimePreKeys are required.',
-      });
-    }
-
-    if (!signedPreKey.keyId || !signedPreKey.publicKey || !signedPreKey.signature) {
-      return res.status(400).json({
-        error: 'signedPreKey must include keyId, publicKey, and signature.',
-      });
-    }
-
-    if (!Array.isArray(oneTimePreKeys) || oneTimePreKeys.length === 0) {
-      return res.status(400).json({
-        error: 'oneTimePreKeys must be a non-empty array.',
-      });
-    }
-
-    if (oneTimePreKeys.length > 20) {
-      return res.status(400).json({
-        error: 'oneTimePreKeys must not exceed 20 keys per batch.',
-      });
-    }
-
-    // ── Validation: exact base64 key lengths, unique keyIds ──
-    const is32ByteBase64 = (b64) => {
-      if (typeof b64 !== 'string') return false;
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) return false;
-      try {
-        return Buffer.from(b64, 'base64').length === 32;
-      } catch {
-        return false;
-      }
-    };
-
-    const isSignature = (sig) => {
-      if (typeof sig !== 'string') return false;
-      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(sig)) return false;
-      try {
-        const len = Buffer.from(sig, 'base64').length;
-        return len > 0 && len <= 64;
-      } catch {
-        return false;
-      }
-    };
-
-    if (!is32ByteBase64(identityKey)) {
-      return res.status(400).json({ error: 'identityKey must be a base64-encoded 32-byte key.' });
-    }
-    if (!is32ByteBase64(signedPreKey.publicKey)) {
-      return res.status(400).json({ error: 'signedPreKey.publicKey must be a base64-encoded 32-byte key.' });
-    }
-    if (!isSignature(signedPreKey.signature)) {
-      return res.status(400).json({ error: 'signedPreKey.signature must be base64 and ≤ 64 bytes.' });
-    }
-
-    const seenKeyIds = new Set();
-    for (const k of oneTimePreKeys) {
-      if (!Number.isInteger(k.keyId) || k.keyId <= 0) {
-        return res.status(400).json({ error: 'oneTimePreKeys entries must have a positive integer keyId.' });
-      }
-      if (seenKeyIds.has(k.keyId)) {
-        return res.status(400).json({ error: `Duplicate one-time pre-key keyId: ${k.keyId}.` });
-      }
-      seenKeyIds.add(k.keyId);
-      if (!is32ByteBase64(k.publicKey)) {
-        return res.status(400).json({ error: 'oneTimePreKeys publicKey must be base64-encoded 32 bytes.' });
-      }
+    const bundleError = validateKeyBundle({ identityKey, signedPreKey, oneTimePreKeys });
+    if (bundleError) {
+      return res.status(400).json({ error: bundleError });
     }
 
     // Build the update payload
@@ -97,25 +33,12 @@ router.post('/upload', authenticate, keyUploadLimiter, async (req, res) => {
     };
 
     // Store the encrypted private key backup if provided.
-    // Validation: all three fields must be present together.
     if (encryptedPrivateKeyBackup) {
-      const { ciphertext, iv, salt } = encryptedPrivateKeyBackup;
-      if (!ciphertext || !iv || !salt) {
-        return res.status(400).json({
-          error: 'encryptedPrivateKeyBackup must include ciphertext, iv, and salt.',
-        });
+      const backupError = validateEncryptedBackup(encryptedPrivateKeyBackup);
+      if (backupError) {
+        return res.status(400).json({ error: backupError });
       }
-      try {
-        if (Buffer.from(salt, 'base64').length !== 16) {
-          return res.status(400).json({ error: 'encryptedPrivateKeyBackup.salt must be 16 bytes.' });
-        }
-        if (Buffer.from(iv, 'base64').length !== 12) {
-          return res.status(400).json({ error: 'encryptedPrivateKeyBackup.iv must be 12 bytes.' });
-        }
-      } catch {
-        return res.status(400).json({ error: 'encryptedPrivateKeyBackup fields must be valid base64.' });
-      }
-      updatePayload.encryptedPrivateKeyBackup = { ciphertext, iv, salt };
+      updatePayload.encryptedPrivateKeyBackup = encryptedPrivateKeyBackup;
     }
 
     // Upsert — create or replace the bundle for this user

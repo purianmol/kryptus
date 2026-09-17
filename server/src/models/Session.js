@@ -20,6 +20,10 @@ const SessionSchema = new Schema({
   deviceId: {
     type: String,
   },
+  // SHA-256 of the per-device token issued by POST /api/v1/devices.
+  deviceTokenHash: {
+    type: String,
+  },
   userAgent: {
     type: String,
   },

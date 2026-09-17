@@ -18,9 +18,12 @@ function generateAccessToken(user) {
 }
 
 /**
- * Generate opaque refresh token + create Session in DB
+ * Generate opaque refresh token + create Session in DB.
+ * deviceId / deviceTokenHash are optional (Phase 1 device binding); when the
+ * client provides them, the session row is bound to that device so the
+ * /api/v1/devices/:deviceId PATCH can verify the per-device token.
  */
-async function createSession(user, userAgent) {
+async function createSession(user, userAgent, { deviceId, deviceTokenHash } = {}) {
   const refreshToken = crypto.randomBytes(64).toString('hex');
   const refreshTokenHash = crypto
     .createHash('sha256')
@@ -36,6 +39,8 @@ async function createSession(user, userAgent) {
     refreshTokenHash,
     userAgent: userAgent || 'unknown',
     expiresAt,
+    deviceId: deviceId || undefined,
+    deviceTokenHash: deviceTokenHash || undefined,
   });
 
   return refreshToken;
@@ -47,7 +52,7 @@ async function createSession(user, userAgent) {
  */
 router.post('/register', async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const { username, password, deviceId } = req.body;
 
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required.' });
@@ -73,8 +78,11 @@ router.post('/register', async (req, res) => {
 
     const user = await User.create({ username, passwordHash });
 
+    // Optional Phase 1 device binding: client sends deviceId on register so the
+    // session row carries the device; the per-device token is issued separately
+    // via POST /api/v1/devices.
     const accessToken = generateAccessToken(user);
-    const refreshToken = await createSession(user, req.headers['user-agent']);
+    const refreshToken = await createSession(user, req.headers['user-agent'], { deviceId });
 
     res.status(201).json({
       message: 'Registration successful.',
@@ -94,7 +102,7 @@ router.post('/register', async (req, res) => {
  */
 router.post('/login', async (req, res) => {
   try {
-    const { username, password } = req.body;
+    const { username, password, deviceId } = req.body;
 
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required.' });
@@ -115,7 +123,7 @@ router.post('/login', async (req, res) => {
     await user.save();
 
     const accessToken = generateAccessToken(user);
-    const refreshToken = await createSession(user, req.headers['user-agent']);
+    const refreshToken = await createSession(user, req.headers['user-agent'], { deviceId });
 
     res.json({
       message: 'Login successful.',
