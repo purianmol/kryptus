@@ -25,6 +25,7 @@ const userRoutes = require('./routes/users');
 const keyRoutes = require('./routes/keys');
 const messageRoutes = require('./routes/messages');
 const devicesRoutes = require('./routes/devices');
+const v1KeyRoutes = require('./routes/v1Keys');
 
 const app = express();
 const server = http.createServer(app);
@@ -58,6 +59,7 @@ app.use('/api/keys', apiLimiter, keyRoutes);
 app.use('/api/messages', apiLimiter, messageRoutes);
 // Phase 1: versioned device bundle API (per-device identity keys)
 app.use('/api/v1/devices', apiLimiter, devicesRoutes);
+app.use('/api/v1/keys', apiLimiter, v1KeyRoutes);
 
 // Health check — verifies API liveness AND database connectivity
 app.get('/api/health', async (req, res) => {

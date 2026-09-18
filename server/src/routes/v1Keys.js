@@ -1,0 +1,155 @@
+const express = require('express');
+const router = express.Router();
+const authenticate = require('../middleware/authenticate');
+const DeviceBundle = require('../models/DeviceBundle');
+const { isUuid } = require('../utils/keyValidation');
+
+/**
+ * GET /api/v1/keys/me
+ * The authenticated user's own devices + backup status.
+ * Does NOT consume one-time pre-keys.
+ * (Defined before /:userId so "me" isn't treated as a userId.)
+ */
+router.get('/me', authenticate, async (req, res) => {
+  try {
+    const devices = await DeviceBundle.find(
+      { userId: req.user.userId },
+      'deviceId identityKey hasBackup'
+    ).lean();
+
+    const out = devices.map((d) => ({
+      deviceId: d.deviceId,
+      identityKey: d.identityKey,
+      hasBackup: !!(d.encryptedPrivateKeyBackup && d.encryptedPrivateKeyBackup.ciphertext),
+      revoked: !!d.revokedAt,
+    }));
+
+    res.json({ devices: out });
+  } catch (error) {
+    console.error('Device self-check error:', error);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/**
+ * GET /api/v1/keys/:userId/devices
+ * List a peer's UNREVOKED device identity keys (for encrypt fan-out).
+ * Only public key material — never private keys or backups.
+ */
+router.get('/:userId/devices', authenticate, async (req, res) => {
+  try {
+    const { userId } = req.params;
+    if (!/^[0-9a-f]{24}$/i.test(userId)) {
+      return res.status(400).json({ error: 'Invalid userId.' });
+    }
+
+    const devices = await DeviceBundle.find(
+      { userId, revokedAt: null },
+      'deviceId identityKey signingKey'
+    )
+      .sort({ lastSeenAt: -1, createdAt: 1 })
+      .lean();
+
+    res.json({
+      devices: devices.map((d) => ({
+        deviceId: d.deviceId,
+        identityKey: d.identityKey,
+        signingKey: d.signingKey,
+      })),
+    });
+  } catch (error) {
+    console.error('Peer devices error:', error);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/**
+ * GET /api/v1/keys/:userId/device/:deviceId
+ * Fetch one device bundle and ATOMICALLY consume one unused one-time pre-key.
+ *
+ * Uses arrayFilters: the update marks the FIRST unused pre-key used, and the
+ * operation is serialized per document, so two concurrent fetches each receive a
+ * DISTINCT one-time pre-key (no reuse). `new: false` returns the pre-update doc
+ * so we can read which keyId was consumed.
+ */
+router.get('/:userId/device/:deviceId', authenticate, async (req, res) => {
+  try {
+    const { userId, deviceId } = req.params;
+    if (!/^[0-9a-f]{24}$/i.test(userId)) {
+      return res.status(400).json({ error: 'Invalid userId.' });
+    }
+    if (!isUuid(deviceId)) {
+      return res.status(400).json({ error: 'deviceId must be a UUIDv4.' });
+    }
+
+    // Consume exactly ONE unused one-time pre-key, serialized and race-free.
+    // Loop: read the lowest-unused keyId, then atomically mark THAT exact
+    // keyId used. If another request grabbed it in between, the update matches
+    // 0 docs and we re-read. This guarantees every fetch returns a distinct OTP
+    // even under full concurrency.
+    let bundle = null;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const snapshot = await DeviceBundle.findOne(
+        { userId, deviceId, revokedAt: null },
+        'identityKey signingKey signedPreKey oneTimePreKeys'
+      ).lean();
+
+      if (!snapshot) {
+        return res.status(404).json({ error: 'Device key bundle not found.' });
+      }
+
+      const unused = snapshot.oneTimePreKeys
+        .filter((k) => !k.used)
+        .sort((a, b) => a.keyId - b.keyId);
+
+      if (unused.length === 0) {
+        // OTPs exhausted — return the bundle without a one-time pre-key.
+        return res.json({
+          deviceId: snapshot.deviceId,
+          identityKey: snapshot.identityKey,
+          signingKey: snapshot.signingKey,
+          signedPreKey: snapshot.signedPreKey,
+          oneTimePreKey: null,
+        });
+      }
+
+      const target = unused[0]; // lowest unused keyId
+
+      const updated = await DeviceBundle.findOneAndUpdate(
+        { userId, deviceId, revokedAt: null, 'oneTimePreKeys': { $elemMatch: { keyId: target.keyId, used: false } } },
+        { $set: { 'oneTimePreKeys.$.used': true } },
+        { new: true }
+      );
+
+      if (updated) {
+        bundle = updated;
+        return res.json({
+          deviceId: bundle.deviceId,
+          identityKey: bundle.identityKey,
+          signingKey: bundle.signingKey,
+          signedPreKey: bundle.signedPreKey,
+          oneTimePreKey: { keyId: target.keyId, publicKey: target.publicKey },
+        });
+      }
+      // Race: another request consumed `target` first — retry with the next.
+    }
+
+    // Unlikely (high churn); degrade to bundle-without-OTP rather than error.
+    const fallback = await DeviceBundle.findOne({ userId, deviceId, revokedAt: null }).lean();
+    if (!fallback) {
+      return res.status(404).json({ error: 'Device key bundle not found.' });
+    }
+    return res.json({
+      deviceId: fallback.deviceId,
+      identityKey: fallback.identityKey,
+      signingKey: fallback.signingKey,
+      signedPreKey: fallback.signedPreKey,
+      oneTimePreKey: null,
+    });
+  } catch (error) {
+    console.error('Device key fetch error:', error);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+module.exports = router;
