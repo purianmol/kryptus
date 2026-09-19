@@ -1,15 +1,21 @@
 import nacl from 'tweetnacl';
 import naclUtil from 'tweetnacl-util';
+import { argon2id } from '@noble/hashes/argon2.js';
 
 /**
  * Crypto Service — Client-side E2EE operations using tweetnacl.
  *
  * Implements:
  * - Identity key pair generation (Curve25519)
+ * - Ed25519 signing key (signs the signed pre-key — Phase 4 verification)
  * - Signed pre-key + one-time pre-key generation
- * - X3DH-style key exchange (shared secret derivation)
+ * - Shared secret derivation (identity ECDH in Phase 0; X3DH lands in Phase 4)
  * - Message encryption/decryption (XSalsa20-Poly1305 AEAD)
  * - Safety number / fingerprint computation
+ * - Argon2id recovery-key derivation (backup encryption)
+ *
+ * KEY STORAGE (Phase 2 mandate): plaintext private keys are MEMORY-ONLY.
+ * Persistence exists only as the server-side encrypted backup. See services/device.js.
  */
 
 const PREKEY_COUNT = 10;
@@ -29,21 +35,43 @@ export function generateIdentityKeyPair() {
 }
 
 /**
- * Generate a signed pre-key.
- * In a full implementation, the signature would use an Ed25519 signing key.
- * Here we use a simplified approach: sign the pre-key with the identity secret key
- * via nacl.sign (we generate an Ed25519 signing key from the identity for this).
+ * Generate an Ed25519 signing key pair (verifies signed pre-keys).
+ * The verification key is published in the device bundle as `signingKey`;
+ * the secret signing key never leaves the device.
  */
-export function generateSignedPreKey(keyId) {
-  const keyPair = nacl.box.keyPair();
+export function generateSigningKeyPair() {
+  const keyPair = nacl.sign.keyPair();
   return {
-    keyId,
     publicKey: naclUtil.encodeBase64(keyPair.publicKey),
     secretKey: naclUtil.encodeBase64(keyPair.secretKey),
-    // Simplified signature: hash of the public key (in production, use Ed25519 sign)
-    signature: naclUtil.encodeBase64(
-      nacl.hash(keyPair.publicKey).slice(0, 64)
-    ),
+  };
+}
+
+/**
+ * Sign bytes with an Ed25519 secret signing key.
+ * @param {Uint8Array} msg
+ * @param {string} signingSecretBase64
+ * @returns {string} base64 signature
+ */
+export function signWithSigningKey(msg, signingSecretBase64) {
+  const sig = nacl.sign.detached(msg, naclUtil.decodeBase64(signingSecretBase64));
+  return naclUtil.encodeBase64(sig);
+}
+
+/**
+ * Generate a signed pre-key (X25519) signed by the Ed25519 signing key.
+ * Replaces the old "hash as signature" placeholder with a real Ed25519
+ * signature over the pre-key public key bytes.
+ */
+export function generateSignedPreKey(keyId, signingSecretBase64) {
+  const keyPair = nacl.box.keyPair();
+  const publicKeyBytes = keyPair.publicKey;
+  const signature = signWithSigningKey(publicKeyBytes, signingSecretBase64);
+  return {
+    keyId,
+    publicKey: naclUtil.encodeBase64(publicKeyBytes),
+    secretKey: naclUtil.encodeBase64(keyPair.secretKey),
+    signature,
   };
 }
 
@@ -64,17 +92,19 @@ export function generateOneTimePreKeys(startKeyId, count = PREKEY_COUNT) {
 }
 
 /**
- * Generate the full key bundle for upload.
- * Returns { publicBundle (for server), privateKeys (for local storage) }
+ * Generate a full per-device key bundle.
+ * Returns { publicBundle (for the server), privateKeys (MEMORY-ONLY) }.
  */
-export function generateFullKeyBundle() {
+export function generateDeviceKeyBundle() {
   const identity = generateIdentityKeyPair();
-  const signedPreKey = generateSignedPreKey(1);
+  const signing = generateSigningKeyPair();
+  const signedPreKey = generateSignedPreKey(1, signing.secretKey);
   const oneTimePreKeys = generateOneTimePreKeys(1);
 
   return {
     publicBundle: {
       identityKey: identity.publicKey,
+      signingKey: signing.publicKey,
       signedPreKey: {
         keyId: signedPreKey.keyId,
         publicKey: signedPreKey.publicKey,
@@ -87,11 +117,15 @@ export function generateFullKeyBundle() {
     },
     privateKeys: {
       identityKey: identity,
+      signingKey: signing,
       signedPreKey,
       oneTimePreKeys,
     },
   };
 }
+
+// Backward-compat alias: registration flow used generateFullKeyBundle().
+export { generateDeviceKeyBundle as generateFullKeyBundle };
 
 // ── X3DH Key Exchange ──
 
@@ -185,108 +219,100 @@ export function computeFingerprint(identityKey1Base64, identityKey2Base64) {
   return hex.match(/.{1,5}/g).join(' ');
 }
 
-// ── Key Storage (localStorage) ──
+// ── Password-Encrypted Key Backup (Web Crypto AES-GCM + Argon2id) ──
 
 /**
- * Save private keys to localStorage.
- * Shared secrets are deliberately NOT stored here — they are always
- * derived on-the-fly from (myPrivateKey + peerPublicKey) to prevent
- * stale-key decryption failures when a peer re-generates their keys.
+ * Derive an AES-GCM CryptoKey from the RECOVERY PASSPHRASE via Argon2id.
+ *
+ * WebCrypto has no Argon2; @noble/hashes provides an audited pure-JS Argon2id.
+ * Derivation happens only on unlock/setup/passphrase-change (never per message),
+ * so the ~0.5s cost is not in the steady-state path.
+ *
+ * @param {string} passphrase - user's recovery passphrase (never leaves client)
+ * @param {Uint8Array} salt   - 16 random bytes
+ * @returns {Promise<CryptoKey>} AES-GCM key (non-extractable)
  */
-export function savePrivateKeys(userId, privateKeys) {
-  localStorage.setItem(`keys_${userId}`, JSON.stringify(privateKeys));
-}
+async function deriveRecoveryKey(passphrase, salt) {
+  // Argon2id (RFC 9106): t=3, m=64MiB, p=2. m is in KiB per noble-hashes.
+  const raw = argon2id(passphrase, salt, {
+    t: 3,
+    m: 64 * 1024, // 64 MiB
+    p: 2,
+  });
 
-export function loadPrivateKeys(userId) {
-  const stored = localStorage.getItem(`keys_${userId}`);
-  return stored ? JSON.parse(stored) : null;
-}
-
-export function clearPrivateKeys(userId) {
-  localStorage.removeItem(`keys_${userId}`);
-}
-
-// ── Password-Encrypted Key Backup (Web Crypto API) ──
-
-/**
- * Derive an AES-GCM CryptoKey from a password and salt using PBKDF2.
- * @param {string} password - User's login password (UTF-8)
- * @param {Uint8Array} salt  - Random 16-byte salt
- * @returns {Promise<CryptoKey>}
- */
-async function deriveKeyFromPassword(password, salt) {
-  const enc = new TextEncoder();
-  const keyMaterial = await window.crypto.subtle.importKey(
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw',
-    enc.encode(password),
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
-  return window.crypto.subtle.deriveKey(
-    {
-      name: 'PBKDF2',
-      salt,
-      iterations: 310_000, // NIST recommended minimum for PBKDF2-SHA-256
-      hash: 'SHA-256',
-    },
-    keyMaterial,
-    { name: 'AES-GCM', length: 256 },
+    raw,
+    { name: 'AES-GCM' },
     false,
     ['encrypt', 'decrypt']
   );
+  return keyMaterial;
 }
 
 /**
- * Encrypt private keys with a password-derived AES-GCM key.
- * Returns { ciphertext, iv, salt } — all base64 strings — safe to send to server.
+ * Encrypt the private key bundle with the recovery passphrase.
+ * Returns { ciphertext, iv, salt, aad, version } — all base64 strings, safe to
+ * send to the server (ciphertext only; passphrase never leaves the client).
  *
- * @param {object} privateKeys - The private key bundle to back up
- * @param {string} password    - User's login password
- * @returns {Promise<{ ciphertext: string, iv: string, salt: string }>}
+ * @param {object} privateKeys - the device's private key bundle
+ * @param {string} passphrase  - user's recovery passphrase
+ * @param {{ userId: string, deviceId: string }} ctx - for AAD binding
+ * @returns {Promise<{ciphertext, iv, salt, aad, version}>}
  */
-export async function encryptPrivateKeys(privateKeys, password) {
-  const salt = window.crypto.getRandomValues(new Uint8Array(16));
-  const iv   = window.crypto.getRandomValues(new Uint8Array(12)); // AES-GCM standard nonce
-  const key  = await deriveKeyFromPassword(password, salt);
+export async function encryptPrivateKeys(privateKeys, passphrase, { userId, deviceId } = {}) {
+  const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
+  const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
+  const key = await deriveRecoveryKey(passphrase, salt);
 
+  // AAD binds the ciphertext to (account, device, version) so a backup cannot
+  // be swapped between accounts/devices.
+  const aad = new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
   const enc = new TextEncoder();
-  const ciphertextBuffer = await window.crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+  const ciphertextBuffer = await globalThis.crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad },
     key,
     enc.encode(JSON.stringify(privateKeys))
   );
 
-  // Convert buffers to base64 for JSON transport
+  const toB64 = (buf) => globalThis.btoa(String.fromCharCode(...new Uint8Array(buf)));
   return {
-    ciphertext: btoa(String.fromCharCode(...new Uint8Array(ciphertextBuffer))),
-    iv:         btoa(String.fromCharCode(...iv)),
-    salt:       btoa(String.fromCharCode(...salt)),
+    ciphertext: toB64(ciphertextBuffer),
+    iv: toB64(iv),
+    salt: toB64(salt),
+    aad: globalThis.btoa(String.fromCharCode(...aad)),
+    version: 1,
   };
 }
 
 /**
- * Decrypt an encrypted key backup using the user's password.
- * Throws a DOMException ('OperationError') if the password is wrong or the data is corrupted.
- *
- * @param {{ ciphertext: string, iv: string, salt: string }} encryptedBackup
- * @param {string} password
- * @returns {Promise<object>} The decrypted private key bundle
+ * Decrypt an encrypted key backup using the recovery passphrase.
+ * Throws a DOMException ('OperationError') on a wrong passphrase/corruption.
  */
-export async function decryptPrivateKeys(encryptedBackup, password) {
-  const { ciphertext, iv: ivB64, salt: saltB64 } = encryptedBackup;
+export async function decryptPrivateKeys(encryptedBackup, passphrase, { userId, deviceId } = {}) {
+  const { ciphertext, iv: ivB64, salt: saltB64, aad: aadB64 } = encryptedBackup;
 
-  // Decode base64 → Uint8Array
-  const toBytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-  const salt       = toBytes(saltB64);
-  const iv         = toBytes(ivB64);
-  const cipherBuf  = toBytes(ciphertext);
+  const toBytes = (b64) => Uint8Array.from(globalThis.atob(b64), (c) => c.charCodeAt(0));
+  const salt = toBytes(saltB64);
+  const iv = toBytes(ivB64);
+  const cipherBuf = toBytes(ciphertext);
 
-  const key = await deriveKeyFromPassword(password, salt);
+  const key = await deriveRecoveryKey(passphrase, salt);
 
-  // Will throw DOMException on wrong password (authentication tag mismatch)
-  const plaintextBuffer = await window.crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv },
+  const aadBytes = aadB64 ? toBytes(aadB64) : new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
+
+  // If the caller provided binding context, verify the stored AAD matches it.
+  // This prevents a backup fetched under the wrong account/device from being
+  // silently decrypted.
+  if (aadB64 && userId) {
+    const expected = new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
+    if (Buffer.from(aadBytes).toString('hex') !== Buffer.from(expected).toString('hex')) {
+      throw new DOMException('Backup AAD does not match this account/device.', 'OperationError');
+    }
+  }
+
+  const plaintextBuffer = await globalThis.crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv, additionalData: aadBytes },
     key,
     cipherBuf
   );

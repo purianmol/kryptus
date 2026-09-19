@@ -2,455 +2,415 @@ import { createContext, useContext, useState, useCallback, useEffect, useRef } f
 import { useAuth } from './AuthContext';
 import api from '../services/api';
 import {
-  generateFullKeyBundle,
+  generateDeviceKeyBundle,
   performKeyExchange,
   encryptMessage,
   decryptMessage,
   computeFingerprint,
-  savePrivateKeys,
-  loadPrivateKeys,
   encryptPrivateKeys,
   decryptPrivateKeys,
 } from '../services/crypto';
+import {
+  ensureDeviceId,
+  saveDeviceId,
+  storeKeysInMemory,
+  loadKeysFromMemory,
+  zeroizeUserKeys,
+  legacyKeysExist,
+  clearLegacyKeys,
+  saveDeviceToken,
+  loadDeviceToken,
+} from '../services/device';
 
 const CryptoContext = createContext(null);
 
 /**
- * KEY RESTORE STATES
- *   'idle'                — initial state, no user logged in
- *   'checking'            — fetching key info from server
- *   'needs_password'      — backup found on new device, waiting for password to decrypt
- *   'no_backup'           — no backup on server (old account), must generate fresh keys WITH password
- *   'needs_backup_upload' — keys exist locally but no backup on server; prompt for password to create backup
- *   'needs_reupload'      — local keys don't match server AND no backup; re-upload our keys + create backup
- *   'keys_mismatch_restore' — local keys don't match server BUT backup exists; restore from backup
- *   'restoring'           — decryption / key operation in progress
- *   'done'                — keys are ready
+ * KEY RESTORE STATES (Phase 2 per-device, memory-only)
+ *   'idle'                — no user logged in
+ *   'checking'            — fetching device/backup state from server
+ *   'new_device_join'     — new device: register it, offer backup restore for
+ *                            legacy history (read-only)
+ *   'restore_backup'      — backup exists; user entered passphrase; decrypt
+ *                            into MEMORY as read-only legacy keys
+ *   'device_revoked'      — my device was revoked remotely
+ *   'restoring'           — a crypto/network operation is in flight
+ *   'done'                — device active, keys in memory
+ *
+ * Invariants (mandated): plaintext private keys are NEVER persisted in browser
+ * storage. Persistence exists only as the server-side encrypted backup.
  */
 
 export function CryptoProvider({ children }) {
   const { user, setInitializeKeys } = useAuth();
-  const [privateKeys, setPrivateKeys] = useState(null);
 
-  // Key restore UI state
+  // The active deviceId (non-secret, persisted) and its in-memory keys.
+  const [deviceId, setDeviceId] = useState(null);
+  const [privateKeys, setPrivateKeys] = useState(null);
   const [restoreState, setRestoreState] = useState('idle');
   const [restoreError, setRestoreError] = useState(null);
 
-  // In-memory cache of peer public keys (identity key strings fetched from server)
-  // NOT persisted to localStorage — fetched fresh per session to avoid stale-key bugs.
+  // In-memory peer public-key cache (never persisted).
   const peerPublicKeysRef = useRef({});
+  // Guard against double key generation/registration.
+  const busyRef = useRef(false);
 
-  // Lock to prevent double key generation
-  const generatingRef = useRef(false);
-
-  // ── Load / restore private keys when user changes ──
+  // ── On user change: reset and reconcile with the server ──
   useEffect(() => {
-    peerPublicKeysRef.current = {}; // clear peer cache on user change
+    peerPublicKeysRef.current = {};
     setRestoreError(null);
 
     if (!user) {
+      zeroizeUserKeys(); // wipe any leftover in-memory keys
       setPrivateKeys(null);
+      setDeviceId(null);
       setRestoreState('idle');
       return;
     }
 
-    // Fast path: keys already in localStorage for this browser
-    const localKeys = loadPrivateKeys(user._id);
-    if (localKeys) {
-      console.log('[Crypto] Loaded existing keys for', user.username);
-      setPrivateKeys(localKeys);
+    const userId = user._id;
+    const myDeviceId = ensureDeviceId(userId);
+    setDeviceId(myDeviceId);
+
+    // If we already unlocked this session, stay unlocked.
+    const inMemory = loadKeysFromMemory(userId, myDeviceId);
+    if (inMemory) {
+      setPrivateKeys(inMemory);
       setRestoreState('done');
-
-      // Background check: verify key consistency and backup status
-      api.fetchOwnKeyInfo().then((data) => {
-        if (!data) return; // no key bundle on server yet (shouldn't happen, but safe)
-
-        const localPubKey = localKeys.identityKey.publicKey;
-        const serverPubKey = data.identityKey;
-        const hasBackup = data.hasBackup;
-
-        if (localPubKey === serverPubKey) {
-          // Keys match server — check backup status
-          if (!hasBackup) {
-            console.warn('[Crypto] Keys match server but NO backup exists — prompting for backup upload');
-            setRestoreState('needs_backup_upload');
-          }
-          // else: everything is perfect, stay 'done'
-        } else {
-          // Keys DON'T match server — another device overwrote them
-          console.warn('[Crypto] LOCAL keys do NOT match server! Split-brain detected.');
-          if (hasBackup) {
-            // Backup exists from the other device — offer to restore
-            setRestoreState('keys_mismatch_restore');
-          } else {
-            // No backup — our local keys are the only copy. Re-upload them.
-            setRestoreState('needs_reupload');
-          }
-        }
-      }).catch((err) => {
-        console.error('[Crypto] Failed to check key consistency:', err);
-        // Don't block the user — keys still work for this browser
-      });
-
       return;
     }
 
-    // No local keys — check if there is a password-encrypted backup on the server.
-    // This is the new-device / new-browser path.
-    console.log('[Crypto] No local keys — checking server for encrypted backup…');
+    // Reconcile with the server: is my device registered? is there a backup?
     setRestoreState('checking');
-
-    api.fetchKeyBackup().then((data) => {
-      if (data && data.encryptedPrivateKeyBackup && data.encryptedPrivateKeyBackup.ciphertext) {
-        // Backup exists — user must enter their password to decrypt
-        setRestoreState('needs_password');
-      } else {
-        // No backup — must generate fresh keys (old account or first device)
-        setRestoreState('no_backup');
-      }
-    }).catch(() => {
-      setRestoreState('no_backup');
-    });
-
-  }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  /**
-   * restoreKeysWithPassword — called by KeyRestoreModal when user submits password.
-   * Fetches the backup, decrypts it, saves to localStorage, and marks state done.
-   */
-  const restoreKeysWithPassword = useCallback(async (password) => {
-    if (!user) return;
-    setRestoreState('restoring');
-    setRestoreError(null);
-
-    try {
-      const data = await api.fetchKeyBackup();
-      if (!data || !data.encryptedPrivateKeyBackup) {
-        throw new Error('Could not fetch key backup from server.');
-      }
-
-      // Decrypt entirely client-side — password never leaves the browser
-      const restoredKeys = await decryptPrivateKeys(data.encryptedPrivateKeyBackup, password);
-
-      savePrivateKeys(user._id, restoredKeys);
-      setPrivateKeys(restoredKeys);
-      setRestoreState('done');
-      console.log('[Crypto] Keys restored from encrypted backup for', user.username);
-    } catch (err) {
-      console.error('[Crypto] Key restore failed:', err);
-      // DOMException with name 'OperationError' = wrong password / corrupted ciphertext
-      if (err.name === 'OperationError' || err instanceof DOMException) {
-        setRestoreError('Incorrect password. Please try again.');
-      } else {
-        setRestoreError('Failed to restore keys. Please try again.');
-      }
-      setRestoreState('needs_password');
-    }
+    api
+      .fetchOwnDevicesV1()
+      .then((data) => {
+        if (!data) return;
+        const myDevice = data.devices.find((d) => d.deviceId === myDeviceId);
+        if (!myDevice) {
+          // This browser isn't registered yet → join (fresh device).
+          setRestoreState('new_device_join');
+        } else if (myDevice.revoked) {
+          setRestoreState('device_revoked');
+        } else {
+          // Device is registered but keys aren't unlocked this session.
+          // If there's a backup, offer unlock (the active-device backup).
+          const hasAnyBackup = data.devices.some((d) => d.hasBackup);
+          setRestoreState(hasAnyBackup ? 'restore_backup' : 'new_device_join');
+        }
+      })
+      .catch((err) => {
+        console.error('[Crypto] Device reconciliation failed:', err);
+        // Don't hard-block; allow re-join (the device may be freshly registered).
+        setRestoreState('new_device_join');
+      });
   }, [user]);
 
   /**
-   * generateNewKeysWithPassword — generates fresh keys AND creates encrypted backup.
-   * Replaces the old skipRestoreAndGenerateNewKeys that didn't create a backup.
-   * Used from the 'no_backup' flow when there's no existing backup on server.
-   *
-   * @param {string} password — user's password, used to encrypt the backup
+   * registerDeviceWithPassphrase — new-device join.
+   * Generates this device's key bundle, encrypts a backup with the recovery
+   * passphrase, registers the device, and keeps the keys in MEMORY.
+   * @param {string} passphrase
    */
-  const generateNewKeysWithPassword = useCallback(async (password) => {
-    if (!user) return;
-    setRestoreState('restoring');
-    setRestoreError(null);
-    try {
-      await _generateAndUploadKeys(user._id, password);
-      setRestoreState('done');
-    } catch (err) {
-      console.error('[Crypto] Key generation failed:', err);
-      setRestoreError('Failed to generate keys. Please try again.');
-      setRestoreState('no_backup');
-    }
-  }, [user]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  /**
-   * uploadBackupWithPassword — encrypts current local private keys and uploads
-   * ONLY the backup to the server (doesn't re-upload the full key bundle).
-   * Used when keys are in sync with the server but no backup exists.
-   *
-   * @param {string} password — user's password, used to encrypt the backup
-   */
-  const uploadBackupWithPassword = useCallback(async (password) => {
-    if (!user || !privateKeys) return;
-    setRestoreState('restoring');
-    setRestoreError(null);
-    try {
-      const encryptedBackup = await encryptPrivateKeys(privateKeys, password);
-      await api.uploadKeyBackup(encryptedBackup);
-      setRestoreState('done');
-      console.log('[Crypto] Key backup created and uploaded for', user.username);
-    } catch (err) {
-      console.error('[Crypto] Backup upload failed:', err);
-      setRestoreError('Failed to create backup. Please try again.');
-      setRestoreState('needs_backup_upload');
-    }
-  }, [user, privateKeys]);
-
-  /**
-   * reuploadKeysWithPassword — re-uploads the FULL key bundle from localStorage
-   * to the server AND creates an encrypted backup. Used when another device
-   * overwrote our keys on the server and no backup exists.
-   *
-   * @param {string} password — user's password, used to encrypt the backup
-   */
-  const reuploadKeysWithPassword = useCallback(async (password) => {
-    if (!user || !privateKeys) return;
-    setRestoreState('restoring');
-    setRestoreError(null);
-    try {
-      // Encrypt backup
-      const encryptedBackup = await encryptPrivateKeys(privateKeys, password);
-
-      // Re-upload full key bundle with the backup
-      const publicBundle = {
-        identityKey: privateKeys.identityKey.publicKey,
-        signedPreKey: {
-          keyId: privateKeys.signedPreKey.keyId || 1,
-          publicKey: privateKeys.signedPreKey.publicKey,
-          signature: privateKeys.signedPreKey.signature || 'migrated',
-        },
-        oneTimePreKeys: (privateKeys.oneTimePreKeys || []).map((k, i) => ({
-          keyId: k.keyId || i + 1,
-          publicKey: k.publicKey,
-        })),
-        encryptedPrivateKeyBackup: encryptedBackup,
-      };
-
-      await api.uploadKeys(publicBundle);
-      setRestoreState('done');
-      console.log('[Crypto] Keys re-uploaded and backup created for', user.username);
-    } catch (err) {
-      console.error('[Crypto] Key re-upload failed:', err);
-      setRestoreError('Failed to re-sync keys. Please try again.');
-      setRestoreState('needs_reupload');
-    }
-  }, [user, privateKeys]);
-
-  /**
-   * Internal helper — generates key bundle, uploads public part (+ encrypted backup
-   * if password is provided), saves private part to localStorage.
-   * Protected by generatingRef to prevent double invocation.
-   *
-   * @param {string} userId
-   * @param {string|null} password — if provided, encrypts and uploads private key backup
-   */
-  const _generateAndUploadKeys = async (userId, password) => {
-    if (generatingRef.current) return;
-    generatingRef.current = true;
-    try {
-      const { publicBundle, privateKeys: newKeys } = generateFullKeyBundle();
-
-      let encryptedPrivateKeyBackup = undefined;
-      if (password) {
-        try {
-          encryptedPrivateKeyBackup = await encryptPrivateKeys(newKeys, password);
-        } catch (encErr) {
-          // Non-fatal: if encryption fails, we still upload the public bundle
-          console.error('[Crypto] Failed to encrypt key backup:', encErr);
-        }
-      }
-
-      await api.uploadKeys({ ...publicBundle, encryptedPrivateKeyBackup });
-      savePrivateKeys(userId, newKeys);
-      setPrivateKeys(newKeys);
-      console.log('[Crypto] Keys generated and uploaded for userId:', userId,
-        encryptedPrivateKeyBackup ? '(with encrypted backup)' : '(no backup)');
-    } catch (err) {
-      console.error('Key generation/upload failed:', err);
-      throw err; // re-throw so caller can handle
-    } finally {
-      generatingRef.current = false;
-    }
-  };
-
-  /**
-   * initializeKeys — called explicitly after registration with the user's password
-   * so we can generate the encrypted backup immediately.
-   * Generates, uploads and saves a new key bundle only if none exists.
-   *
-   * @param {object} activeUser
-   * @param {string} password — user's registration password, used for backup encryption
-   */
-  const initializeKeys = useCallback(
-    async (activeUser = user, password = null) => {
-      if (!activeUser) return;
-
-      const existing = loadPrivateKeys(activeUser._id);
-      if (existing) {
-        setPrivateKeys(existing);
-        setRestoreState('done');
-        return existing;
-      }
-
+  const registerDeviceWithPassphrase = useCallback(
+    async (passphrase) => {
+      if (!user || busyRef.current) return;
+      busyRef.current = true;
       setRestoreState('restoring');
+      setRestoreError(null);
       try {
-        await _generateAndUploadKeys(activeUser._id, password);
+        const userId = user._id;
+        const myDeviceId = ensureDeviceId(userId);
+
+        const { publicBundle, privateKeys: newKeys } = generateDeviceKeyBundle();
+
+        // Encrypt the private bundle into a server-side backup.
+        const encryptedBackup = await encryptPrivateKeys(newKeys, passphrase, {
+          userId,
+          deviceId: myDeviceId,
+        });
+
+        await api.registerDevice({
+          ...publicBundle,
+          encryptedPrivateKeyBackup: encryptedBackup,
+        }).then((res) => {
+          if (res.deviceToken) saveDeviceToken(userId, res.deviceToken);
+          return res;
+        });
+
+        // Memory-only: keep the private keys in memory, never persist them.
+        storeKeysInMemory(userId, myDeviceId, newKeys);
+        setPrivateKeys(newKeys);
+        setDeviceId(myDeviceId);
         setRestoreState('done');
+
+        // If legacy plaintext keys exist (pre-Phase-2 account), remove them now
+        // that a backup is established.
+        if (legacyKeysExist(userId)) clearLegacyKeys(userId);
       } catch (err) {
-        console.error('[Crypto] Failed to initialize keys on registration:', err);
-        setRestoreError('Failed to generate keys. Please try again.');
-        setRestoreState('no_backup');
+        console.error('[Crypto] Device registration failed:', err);
+        setRestoreError(err.message || 'Failed to register this device. Please try again.');
+        setRestoreState('new_device_join');
+      } finally {
+        busyRef.current = false;
       }
     },
-    [user] // eslint-disable-line react-hooks/exhaustive-deps
+    [user]
   );
 
-  // Wire initializeKeys into AuthContext so register() can call it with the password.
+  /**
+   * restoreKeysWithPassphrase — unlock the device keys from the encrypted backup.
+   * Decrypts into MEMORY only.
+   * @param {string} passphrase
+   */
+  const restoreKeysWithPassphrase = useCallback(
+    async (passphrase) => {
+      if (!user || busyRef.current) return;
+      busyRef.current = true;
+      setRestoreState('restoring');
+      setRestoreError(null);
+      try {
+        const userId = user._id;
+        const myDeviceId = ensureDeviceId(userId);
+
+        // Try the device's own backup first; fall back to any account backup.
+        const data = await api.fetchKeyBackupV1();
+        if (!data || !data.encryptedPrivateKeyBackup || !data.encryptedPrivateKeyBackup.ciphertext) {
+          throw new Error('No encrypted key backup found on the server.');
+        }
+
+        const restoredKeys = await decryptPrivateKeys(data.encryptedPrivateKeyBackup, passphrase, {
+          userId,
+          deviceId: myDeviceId,
+        });
+
+        storeKeysInMemory(userId, myDeviceId, restoredKeys);
+        setPrivateKeys(restoredKeys);
+        setDeviceId(myDeviceId);
+        setRestoreState('done');
+
+        if (legacyKeysExist(userId)) clearLegacyKeys(userId);
+      } catch (err) {
+        console.error('[Crypto] Key restore failed:', err);
+        if (err.name === 'OperationError' || err instanceof DOMException) {
+          setRestoreError('Incorrect passphrase. Please try again.');
+        } else {
+          setRestoreError(err.message || 'Failed to restore keys. Please try again.');
+        }
+        setRestoreState('restore_backup');
+      } finally {
+        busyRef.current = false;
+      }
+    },
+    [user]
+  );
+
+  // Backward-compat aliases used by KeyRestoreModal.
+  const generateNewKeysWithPassword = useCallback(
+    async (password) => registerDeviceWithPassphrase(password),
+    [registerDeviceWithPassphrase]
+  );
+  const restoreKeysWithPassword = useCallback(
+    async (password) => restoreKeysWithPassphrase(password),
+    [restoreKeysWithPassphrase]
+  );
+
+  /**
+   * uploadBackupWithPassphrase — re-encrypt the current in-memory keys into a
+   * fresh backup (passphrase change / missing backup). Kept for modal compat.
+   */
+  const uploadBackupWithPassword = useCallback(
+    async (passphrase) => {
+      if (!user || !privateKeys || busyRef.current) return;
+      busyRef.current = true;
+      setRestoreState('restoring');
+      setRestoreError(null);
+      try {
+        const userId = user._id;
+        const myDeviceId = ensureDeviceId(userId);
+        const encryptedBackup = await encryptPrivateKeys(privateKeys, passphrase, {
+          userId,
+          deviceId: myDeviceId,
+        });
+        await api.updateDevice(
+          myDeviceId,
+          loadDeviceToken(userId) || '',
+          { encryptedPrivateKeyBackup: encryptedBackup }
+        );
+        setRestoreState('done');
+      } catch (err) {
+        console.error('[Crypto] Backup upload failed:', err);
+        setRestoreError('Failed to create backup. Please try again.');
+        setRestoreState('restore_backup');
+      } finally {
+        busyRef.current = false;
+      }
+    },
+    [user, privateKeys]
+  );
+
+  const reuploadKeysWithPassword = useCallback(
+    async (passphrase) => {
+      if (!user || !privateKeys) return;
+      // Re-register this device (idempotent-ish) with a fresh backup.
+      await registerDeviceWithPassphrase(passphrase);
+    },
+    [user, privateKeys, registerDeviceWithPassphrase]
+  );
+
+  /**
+   * initializeKeys — called by AuthContext.register() right after signup.
+   * On registration the client knows the passphrase; create the first device +
+   * backup immediately.
+   */
+  const initializeKeys = useCallback(
+    async (activeUser = user, passphrase = null) => {
+      if (!activeUser) return;
+      if (passphrase) {
+        // Re-run the join flow under the active user.
+        await registerDeviceWithPassphrase(passphrase);
+      } else {
+        // No passphrase known (e.g. session restore) — let the unlock flow run.
+        setRestoreState('checking');
+      }
+      return loadKeysFromMemory(activeUser._id, ensureDeviceId(activeUser._id));
+    },
+    [user, registerDeviceWithPassphrase] // eslint-disable-line react-hooks/exhaustive-deps
+  );
+
+  // Wire initializeKeys into AuthContext so register() can call it with password.
   useEffect(() => {
     if (setInitializeKeys) setInitializeKeys(initializeKeys);
   }, [initializeKeys, setInitializeKeys]);
 
   /**
-   * getPeerPublicKey — fetches (and caches in memory) the peer's identity public key.
-   * Always fetches from server on first call per session to avoid stale cache.
+   * getPeerPublicKey — fetch (and cache in memory) a peer device's identity key.
+   * Uses the v1 keys routes so we can address per-device.
    */
-  const getPeerPublicKey = useCallback(async (peerId) => {
-    if (peerPublicKeysRef.current[peerId]) {
-      return peerPublicKeysRef.current[peerId];
-    }
-
-    const bundle = await api.fetchKeyBundle(peerId);
-    if (!bundle || !bundle.identityKey) {
-      console.error('Could not fetch key bundle for peer:', peerId);
-      return null;
-    }
-
-    peerPublicKeysRef.current[peerId] = bundle.identityKey;
-    return bundle.identityKey;
-  }, []);
-
-  /**
-   * getSharedSecret — derives the Diffie-Hellman shared secret on the fly.
-   *
-   * WHY NOT CACHE TO LOCALSTORAGE?
-   *   If a peer regenerates their keys (e.g., cleared browser / new device),
-   *   the server holds the NEW public key but localStorage would hold an old
-   *   shared secret derived from the OLD key → decryption fails silently.
-   *   By always deriving from (mySecretKey + peerPublicKeyFromServer) we
-   *   are guaranteed correctness as long as the server has the peer's current key.
-   *
-   * PERFORMANCE:
-   *   nacl.box.before() completes in <1 ms — no need to persist the result.
-   *   The peer public key IS cached in memory (peerPublicKeysRef) so we avoid
-   *   redundant network round-trips within a session.
-   */
-  const getSharedSecret = useCallback(
-    async (peerId) => {
-      // Try React state first, then fall back to localStorage directly.
-      // This prevents a race where decrypt() is called before the useEffect
-      // that loads privateKeys into state has finished batching.
-      let keys = privateKeys;
-      if (!keys && user) {
-        keys = loadPrivateKeys(user._id);
-        if (keys) setPrivateKeys(keys); // backfill state
+  const getPeerPublicKey = useCallback(
+    async (peerId, peerDeviceId) => {
+      if (peerDeviceId && peerPublicKeysRef.current[peerDeviceId]) {
+        return peerPublicKeysRef.current[peerDeviceId];
       }
 
-      if (!keys) {
-        console.error('No private keys available for user:', user?._id);
-        return null;
+      if (peerDeviceId) {
+        const bundle = await api.fetchPeerDeviceBundle(peerId, peerDeviceId);
+        if (!bundle || !bundle.identityKey) return null;
+        peerPublicKeysRef.current[peerDeviceId] = bundle.identityKey;
+        return bundle.identityKey;
       }
 
-      const peerPubKey = await getPeerPublicKey(peerId);
-      if (!peerPubKey) return null;
-
-      // Symmetric ECDH: nacl.box.before(theirPub, mySec) produces the same
-      // 32-byte secret on both sides (Diffie-Hellman on Curve25519).
-      return performKeyExchange(keys.identityKey.secretKey, peerPubKey);
+      // Fallback (no deviceId): pick the peer's most recently used device.
+      const list = await api.fetchPeerDevices(peerId);
+      if (!list || !list.devices || list.devices.length === 0) return null;
+      const chosen = list.devices[0];
+      peerPublicKeysRef.current[chosen.deviceId] = chosen.identityKey;
+      return chosen.identityKey;
     },
-    [privateKeys, user, getPeerPublicKey]
+    []
   );
 
   /**
-   * establishSession — pre-fetches the peer's public key so the first
-   * send/receive is instant. Call this when opening a conversation.
+   * getSharedSecret — derive the shared secret from (myDevice secret + peer public).
+   * Identity ECDH for Phase 2; X3DH lands in Phase 4.
    */
+  const getSharedSecret = useCallback(
+    async (peerId, peerDeviceId) => {
+      let keys = privateKeys;
+      if (!keys && user && deviceId) {
+        keys = loadKeysFromMemory(user._id, deviceId);
+        if (keys) setPrivateKeys(keys);
+      }
+      if (!keys || !keys.identityKey || !keys.identityKey.secretKey) {
+        console.error('[Crypto] No private keys in memory for user:', user?._id);
+        return null;
+      }
+      const peerPub = await getPeerPublicKey(peerId, peerDeviceId);
+      if (!peerPub) return null;
+      return performKeyExchange(keys.identityKey.secretKey, peerPub);
+    },
+    [privateKeys, user, deviceId, getPeerPublicKey]
+  );
+
   const establishSession = useCallback(
-    async (peerId) => {
-      await getPeerPublicKey(peerId);
+    async (peerId, peerDeviceId) => {
+      await getPeerPublicKey(peerId, peerDeviceId);
     },
     [getPeerPublicKey]
   );
 
-  /** encrypt — encrypts plaintext for peerId using the derived shared secret */
+  /** encrypt — encrypt plaintext for peerId using the derived shared secret. */
   const encrypt = useCallback(
-    async (peerId, plaintext) => {
-      const secret = await getSharedSecret(peerId);
+    async (peerId, plaintext, peerDeviceId) => {
+      const secret = await getSharedSecret(peerId, peerDeviceId);
       if (!secret) throw new Error('Could not establish secure session with peer.');
       return encryptMessage(plaintext, secret);
     },
     [getSharedSecret]
   );
 
-  /** decrypt — decrypts ciphertext from peerId using the derived shared secret.
-   *  If decryption fails, invalidates the cached peer key and retries once
-   *  with a fresh key from the server (handles key rotation gracefully). */
+  /** decrypt — decrypt ciphertext from peerId; retries with a fresh key once. */
   const decrypt = useCallback(
-    async (peerId, ciphertext, iv) => {
-      const secret = await getSharedSecret(peerId);
+    async (peerId, ciphertext, iv, peerDeviceId) => {
+      const secret = await getSharedSecret(peerId, peerDeviceId);
       if (!secret) {
-        console.error('No shared secret — cannot decrypt from peer:', peerId);
+        console.error('[Crypto] No shared secret — cannot decrypt from peer:', peerId);
         return null;
       }
-
       const result = decryptMessage(ciphertext, iv, secret);
       if (result !== null) return result;
 
-      // Decryption failed — the peer may have rotated keys.
-      // Invalidate the cached public key and retry with a fresh one from server.
-      console.warn('[Crypto] Decrypt failed, retrying with fresh peer key for:', peerId);
-      delete peerPublicKeysRef.current[peerId];
-
-      const freshSecret = await getSharedSecret(peerId);
+      // Retry with a fresh peer key (peer may have rotated).
+      if (peerDeviceId) delete peerPublicKeysRef.current[peerDeviceId];
+      const freshSecret = await getSharedSecret(peerId, peerDeviceId);
       if (!freshSecret) return null;
-
       return decryptMessage(ciphertext, iv, freshSecret);
     },
     [getSharedSecret]
   );
 
-  /**
-   * getFingerprint — computes a deterministic "safety number" from both
-   * parties' identity public keys. Keys are sorted before hashing so the
-   * fingerprint is the same regardless of who initiates.
-   */
   const getFingerprint = useCallback(
-    async (peerId) => {
-      // Try React state first, then fall back to localStorage
+    async (peerId, peerDeviceId) => {
       let keys = privateKeys;
-      if (!keys && user) {
-        keys = loadPrivateKeys(user._id);
+      if (!keys && user && deviceId) {
+        keys = loadKeysFromMemory(user._id, deviceId);
         if (keys) setPrivateKeys(keys);
       }
       if (!keys) return null;
-
-      const peerPubKey = await getPeerPublicKey(peerId);
-      if (!peerPubKey) return null;
-      return computeFingerprint(keys.identityKey.publicKey, peerPubKey);
+      const peerPub = await getPeerPublicKey(peerId, peerDeviceId);
+      if (!peerPub) return null;
+      return computeFingerprint(keys.identityKey.publicKey, peerPub);
     },
-    [privateKeys, user, getPeerPublicKey]
+    [privateKeys, user, deviceId, getPeerPublicKey]
   );
+
+  /**
+   * lock — zeroize in-memory keys (relock). State returns to the unlock flow.
+   */
+  const lock = useCallback(() => {
+    if (user) zeroizeUserKeys(user._id);
+    setPrivateKeys(null);
+    setRestoreState(user ? 'restore_backup' : 'idle');
+  }, [user]);
 
   return (
     <CryptoContext.Provider
       value={{
+        deviceId,
         privateKeys,
         restoreState,
         restoreError,
         initializeKeys,
-        restoreKeysWithPassword,
+        registerDeviceWithPassphrase,
+        restoreKeysWithPassphrase,
         generateNewKeysWithPassword,
+        restoreKeysWithPassword,
         uploadBackupWithPassword,
         reuploadKeysWithPassword,
         establishSession,
         encrypt,
         decrypt,
         getFingerprint,
+        lock,
       }}
     >
       {children}

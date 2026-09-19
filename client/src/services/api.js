@@ -210,6 +210,91 @@ class ApiService {
     return data;
   }
 
+  // ── Phase 1/2 device endpoints ──
+
+  /**
+   * Register this device: upload its public key bundle.
+   * Returns the one-time device token (the client stores it).
+   */
+  async registerDevice(bundle) {
+    const res = await this.request('/v1/devices', {
+      method: 'POST',
+      body: JSON.stringify(bundle),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to register device');
+    return data; // { deviceId, deviceToken, availableOneTimeKeys }
+  }
+
+  /**
+   * List the authenticated user's own devices.
+   */
+  async listMyDevices() {
+    const res = await this.request('/v1/devices');
+    return res.json(); // { devices }
+  }
+
+  /**
+   * Refill one-time pre-keys or update the encrypted backup for a device.
+   * @param {string} deviceId
+   * @param {string} deviceToken
+   * @param {{ oneTimePreKeys?, encryptedPrivateKeyBackup? }} body
+   */
+  async updateDevice(deviceId, deviceToken, body) {
+    const res = await this.request(`/v1/devices/${deviceId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+      headers: { 'x-device-token': deviceToken },
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update device');
+    return data;
+  }
+
+  /**
+   * Revoke a device.
+   */
+  async revokeDevice(deviceId) {
+    const res = await this.request(`/v1/devices/${deviceId}`, { method: 'DELETE' });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to revoke device');
+    return data;
+  }
+
+  /**
+   * The authenticated user's own devices + backup status (v1 /keys/me).
+   */
+  async fetchOwnDevicesV1() {
+    const res = await this.request('/v1/keys/me');
+    if (!res.ok) return null;
+    return res.json(); // { devices: [{ deviceId, identityKey, hasBackup, revoked }] }
+  }
+
+  /**
+   * A peer's unrevoked device identity keys.
+   */
+  async fetchPeerDevices(userId) {
+    const res = await this.request(`/v1/keys/${userId}/devices`);
+    return res.json(); // { devices: [{ deviceId, identityKey, signingKey }] }
+  }
+
+  /**
+   * Fetch one peer device bundle; consumes one one-time pre-key atomically.
+   */
+  async fetchPeerDeviceBundle(userId, deviceId) {
+    const res = await this.request(`/v1/keys/${userId}/device/${deviceId}`);
+    return res.json(); // { deviceId, identityKey, signingKey, signedPreKey, oneTimePreKey }
+  }
+
+  /**
+   * Fetch the authenticated user's encrypted backup via the v1 keys router.
+   */
+  async fetchKeyBackupV1() {
+    const res = await this.request('/v1/keys/backup');
+    if (!res.ok) return null;
+    return res.json();
+  }
+
   // ── Message endpoints ──
 
   async getPendingMessages() {

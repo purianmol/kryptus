@@ -20,8 +20,7 @@ export default function Chat() {
   const {
     encrypt, decrypt, establishSession,
     restoreState, restoreError,
-    restoreKeysWithPassword, generateNewKeysWithPassword,
-    uploadBackupWithPassword, reuploadKeysWithPassword,
+    restoreKeysWithPassphrase, registerDeviceWithPassphrase,
   } = useCrypto();
   const { connected, reconnecting, onlineUsers, sendMessage, ackMessage, onMessage, onDelivery, onTyping, emitTyping } = useSocket();
 
@@ -405,7 +404,7 @@ export default function Chat() {
         color: 'var(--text-secondary)',
       }}>
         <div style={{ fontSize: '2rem' }}>🔐</div>
-        <p>{restoreState === 'checking' ? 'Checking for key backup…' : 'Restoring encryption keys…'}</p>
+        <p>{restoreState === 'checking' ? 'Checking for encryption keys…' : 'Restoring encryption keys…'}</p>
       </div>
     );
   }
@@ -575,14 +574,13 @@ export default function Chat() {
         />
       )}
 
-      {/* Key Restore Modal */}
-      {['needs_password', 'no_backup', 'needs_backup_upload', 'needs_reupload', 'keys_mismatch_restore'].includes(restoreState) && (
+      {/* Key Restore / Device Setup Modal */}
+      {['new_device_join', 'restore_backup', 'device_revoked'].includes(restoreState) && (
         <KeyRestoreModal
           mode={restoreState}
-          onRestore={restoreKeysWithPassword}
-          onGenerateNew={generateNewKeysWithPassword}
-          onUploadBackup={uploadBackupWithPassword}
-          onReupload={reuploadKeysWithPassword}
+          onRegister={registerDeviceWithPassphrase}
+          onRestore={restoreKeysWithPassphrase}
+          onReRegister={() => setRestoreState('new_device_join')}
           isLoading={restoreState === 'restoring'}
           error={restoreError}
         />
