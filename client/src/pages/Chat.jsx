@@ -8,7 +8,7 @@ import MessageList from '../components/MessageList';
 import MessageInput from '../components/MessageInput';
 import SafetyNumber from '../components/SafetyNumber';
 import AddFriendPanel from '../components/AddFriendPanel';
-import KeyRestoreModal from '../components/KeyRestoreModal';
+import { toCiphertextCache, fromCiphertextCache } from '../utils/conversationCache';
 
 // UUIDv4 from the Web Crypto API — cryptographically random (replaces Math.random-based generator)
 function generateId() {
@@ -61,17 +61,19 @@ export default function Chat() {
     if (user) {
       const saved = localStorage.getItem(`conversations_${user._id}`);
       if (saved) {
-        try {
-          setConversations(JSON.parse(saved));
-        } catch { /* ignore */ }
+        // Persisted cache is ciphertext-only (no decrypted text).
+        setConversations(fromCiphertextCache(saved));
       }
     }
   }, [user]);
 
-  // Save conversations to localStorage when they change
+  // Save ONLY ciphertext + metadata to localStorage — never decrypted text.
   useEffect(() => {
     if (user && Object.keys(conversations).length > 0) {
-      localStorage.setItem(`conversations_${user._id}`, JSON.stringify(conversations));
+      localStorage.setItem(
+        `conversations_${user._id}`,
+        JSON.stringify(toCiphertextCache(conversations))
+      );
     }
   }, [conversations, user]);
 
@@ -103,6 +105,8 @@ export default function Chat() {
         id: messageId,
         senderId,
         text: plaintext || '🔒 Unable to decrypt',
+        ciphertext, // retained for the ciphertext-only cache (re-decrypt on open)
+        iv,         // retained for the ciphertext-only cache
         timestamp: createdAt || new Date().toISOString(),
         status: 'received',
         failed: !plaintext,
@@ -195,6 +199,8 @@ export default function Chat() {
                     id: msg.messageId,
                     senderId: msg.senderId,
                     text: plaintext || '🔒 Unable to decrypt',
+                    ciphertext: msg.ciphertext,
+                    iv: msg.iv,
                     timestamp: msg.createdAt,
                     status: 'received',
                     failed: !plaintext,
@@ -239,6 +245,8 @@ export default function Chat() {
               id: msg.messageId,
               senderId: msg.senderId,
               text: plaintext || '🔒 Unable to decrypt',
+              ciphertext: msg.ciphertext,
+              iv: msg.iv,
               timestamp: msg.createdAt,
               status: msg.senderId === user._id ? 'delivered' : 'received',
               decryptionFailed: !plaintext,
@@ -285,6 +293,8 @@ export default function Chat() {
           id: messageId,
           senderId: user._id,
           text: text.trim(),
+          ciphertext,
+          iv,
           timestamp: new Date().toISOString(),
           status: 'sent',
         };
