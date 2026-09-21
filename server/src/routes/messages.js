@@ -1,45 +1,17 @@
 const express = require('express');
 const router = express.Router();
 const authenticate = require('../middleware/authenticate');
-const LogicalMessage = require('../models/LogicalMessage');
 const MessageEnvelope = require('../models/MessageEnvelope');
+const { historyFor, pendingFor } = require('../utils/history');
 
 /**
  * GET /api/messages/pending
- * Fallback fetch of all queued (undelivered) envelopes for the authenticated user.
- * Used when the Socket.io flush on reconnect was missed.
+ * Fallback fetch of queued (undelivered) envelopes for the authenticated user.
+ * Dual-read: includes legacy QUEUED rows while USE_DEVICE_BUNDLES is enabled.
  */
 router.get('/pending', authenticate, async (req, res) => {
   try {
-    const envelopes = await MessageEnvelope.find({
-      recipientId: req.user.userId,
-      status: 'QUEUED',
-    })
-      .sort({ createdAt: 1, _id: 1 })
-      .lean();
-
-    const logicals = await LogicalMessage.find({
-      _id: { $in: envelopes.map((e) => e.messageId) },
-    }).lean();
-    const logicalById = new Map(logicals.map((m) => [m._id, m]));
-
-    const messages = envelopes.map((env) => {
-      const logical = logicalById.get(env.messageId) || {};
-      return {
-        messageId: env.messageId,
-        envelopeId: env._id,
-        seq: logical.seq,
-        senderId: logical.senderId ? logical.senderId.toString() : null,
-        senderDeviceId: env.senderDeviceId,
-        recipientDeviceId: env.recipientDeviceId,
-        ciphertext: env.ciphertext,
-        iv: env.iv,
-        kdfVersion: env.kdfVersion,
-        status: env.status,
-        createdAt: env.createdAt,
-      };
-    });
-
+    const messages = await pendingFor(req.user.userId);
     res.json({ messages });
   } catch (error) {
     console.error('Pending messages error:', error);
@@ -49,50 +21,13 @@ router.get('/pending', authenticate, async (req, res) => {
 
 /**
  * GET /api/messages/history/:peerId
- * Fetch full conversation history between the authenticated user and a peer.
- * Logical messages ordered by (seq, createdAt); envelopes joined in.
- * Phase 0 has one envelope per logical message.
+ * Fetch full conversation history with a peer, merged legacy + new-format rows.
+ * Ordered by (seq, createdAt).
  */
 router.get('/history/:peerId', authenticate, async (req, res) => {
   try {
     const { peerId } = req.params;
-    const userId = req.user.userId;
-
-    const [x, y] = [String(userId), String(peerId)].sort();
-    const conversationId = `${x}:${y}`;
-
-    const logicals = await LogicalMessage.find({ conversationId })
-      .sort({ seq: 1, createdAt: 1 })
-      .lean();
-
-    if (logicals.length === 0) {
-      return res.json({ messages: [] });
-    }
-
-    const envelopes = await MessageEnvelope.find({
-      conversationId,
-    }).lean();
-    const envelopeByMessageId = new Map();
-    for (const env of envelopes) {
-      if (!envelopeByMessageId.has(env.messageId)) envelopeByMessageId.set(env.messageId, env);
-    }
-
-    const messages = logicals.map((logical) => {
-      const env = envelopeByMessageId.get(logical._id) || {};
-      return {
-        messageId: logical._id,
-        seq: logical.seq,
-        senderId: logical.senderId.toString(),
-        recipientId: logical.recipientId.toString(),
-        senderDeviceId: env.senderDeviceId || 'legacy',
-        ciphertext: env.ciphertext,
-        iv: env.iv,
-        kdfVersion: env.kdfVersion,
-        status: env.status,
-        createdAt: logical.createdAt,
-      };
-    });
-
+    const messages = await historyFor(req.user.userId, peerId);
     res.json({ messages });
   } catch (error) {
     console.error('History fetch error:', error);
@@ -128,7 +63,7 @@ router.post('/ack', authenticate, async (req, res) => {
 
     res.json({ message: 'Messages acknowledged.' });
   } catch (error) {
-    console.error('Ack messages error:', error);
+    console.error('Ack error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });
