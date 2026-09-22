@@ -89,7 +89,18 @@ function initializeGateway(io) {
     // ── send_message handler (registered FIRST so emits are never missed) ──
     socket.on('send_message', async (data) => {
       try {
-        const { recipientId, messageId, ciphertext, iv } = data;
+        const {
+          recipientId,
+          messageId,
+          ciphertext,
+          iv,
+          senderDeviceId,
+          recipientDeviceId,
+          ephemeralKey,
+          signedPreKeyId,
+          oneTimePreKeyId,
+          kdfVersion,
+        } = data;
 
         if (!recipientId || !messageId || !ciphertext || !iv) {
           return socket.emit('error_message', {
@@ -104,7 +115,9 @@ function initializeGateway(io) {
         }
 
         const conversationId = conversationKey(userId, recipientId);
-        const envelopeId = `${messageId}:legacy`; // recipientDeviceId becomes real in Phase 2/5
+        // Phase 4: envelopes are addressed per recipient device.
+        const envDevice = recipientDeviceId || 'legacy';
+        const envelopeId = `${messageId}:${envDevice}`;
 
         // ── Persist-then-relay: durable write first, notify after ──
         const { seq, alreadyExisting } = await runInTransaction(async (session) => {
@@ -126,7 +139,8 @@ function initializeGateway(io) {
             { session }
           );
 
-          // Phase 0: one envelope per logical message.
+          // Phase 4: one envelope per (message, recipient device), carrying the
+          // X3DH session material (kdfVersion 1) or legacy identity-ECDH (0).
           await MessageEnvelope.create(
             [{
               _id: envelopeId,
@@ -134,11 +148,14 @@ function initializeGateway(io) {
               conversationId,
               senderId: userId,
               recipientId,
-              senderDeviceId: 'legacy',
-              recipientDeviceId: null,
+              senderDeviceId: senderDeviceId || 'legacy',
+              recipientDeviceId: recipientDeviceId || null,
               ciphertext,
               iv,
-              kdfVersion: 0,
+              ephemeralKey: ephemeralKey || undefined,
+              signedPreKeyId: signedPreKeyId || undefined,
+              oneTimePreKeyId: oneTimePreKeyId || undefined,
+              kdfVersion: kdfVersion || 0,
               status: 'QUEUED',
             }],
             { session }
@@ -155,10 +172,14 @@ function initializeGateway(io) {
             seq,
             envelopeId,
             senderId: userId,
-            senderDeviceId: 'legacy',
+            senderDeviceId: senderDeviceId || 'legacy',
+            recipientDeviceId: recipientDeviceId || null,
             ciphertext,
             iv,
-            kdfVersion: 0,
+            ephemeralKey: ephemeralKey || undefined,
+            signedPreKeyId: signedPreKeyId || undefined,
+            oneTimePreKeyId: oneTimePreKeyId || undefined,
+            kdfVersion: kdfVersion || 0,
             createdAt: new Date(),
           });
         }
@@ -172,17 +193,18 @@ function initializeGateway(io) {
     });
 
     // ── msg_ack handler ──
-    // Recipient confirms they received and decrypted an envelope.
+    // Recipient confirms they received and decrypted an envelope. The ack
+    // carries the envelopeId (per-message + recipient device), so delivery
+    // state is tracked per device — not just per message.
     socket.on('msg_ack', async (data) => {
       try {
-        const { messageId } = data;
+        const { messageId, envelopeId } = data;
         if (!messageId) return;
 
-        // Phase 0 envelope id for this recipient is `${messageId}:legacy`.
-        const envelopeId = `${messageId}:legacy`;
+        const envId = envelopeId || `${messageId}:legacy`;
 
         const envelope = await MessageEnvelope.findOneAndUpdate(
-          { _id: envelopeId, messageId, status: 'QUEUED' },
+          { _id: envId, messageId, status: 'QUEUED' },
           { status: 'DELIVERED', deliveredAt: new Date() },
           { new: true }
         );
@@ -193,7 +215,7 @@ function initializeGateway(io) {
           if (logical) {
             const senderSocketId = connectionRegistry.get(logical.senderId.toString());
             if (senderSocketId) {
-              io.to(senderSocketId).emit('msg_delivered', { messageId, envelopeId });
+              io.to(senderSocketId).emit('msg_delivered', { messageId, envelopeId: envId });
             }
           }
         }
@@ -257,8 +279,12 @@ function initializeGateway(io) {
               envelopeId: env._id,
               senderId: logical.senderId ? logical.senderId.toString() : userId,
               senderDeviceId: env.senderDeviceId,
+              recipientDeviceId: env.recipientDeviceId || null,
               ciphertext: env.ciphertext,
               iv: env.iv,
+              ephemeralKey: env.ephemeralKey || null,
+              signedPreKeyId: env.signedPreKeyId ?? null,
+              oneTimePreKeyId: env.oneTimePreKeyId ?? null,
               kdfVersion: env.kdfVersion,
               createdAt: env.createdAt,
             });

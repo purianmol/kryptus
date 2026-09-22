@@ -127,20 +127,193 @@ export function generateDeviceKeyBundle() {
 // Backward-compat alias: registration flow used generateFullKeyBundle().
 export { generateDeviceKeyBundle as generateFullKeyBundle };
 
-// ── X3DH Key Exchange ──
-
 /**
- * Perform symmetric key exchange.
- * Computes shared secret using local identity secret and remote identity public key.
+ * Identity ECDH (kdfVersion 0 / legacy, and fingerprint checks).
+ * Returns the static shared secret from two identity keys.
  */
 export function performKeyExchange(myIdentitySecretKey, theirIdentityPublicKey) {
-  const mySecret = naclUtil.decodeBase64(myIdentitySecretKey);
-  const theirPublic = naclUtil.decodeBase64(theirIdentityPublicKey);
+  return naclUtil.encodeBase64(ecdh(theirIdentityPublicKey, myIdentitySecretKey));
+}
 
-  // Compute shared secret
-  const sharedSecret = nacl.box.before(theirPublic, mySecret);
-  
-  return naclUtil.encodeBase64(sharedSecret);
+// ── X3DH Key Exchange (formal Signal spec; per-device) ──
+
+const X3DH_INFO_PREFIX = 'Kryptus-X3DH-v1|';
+const MSG_INFO_PREFIX = 'Kryptus-msg-v1|';
+
+/**
+ * HKDF-SHA256 via WebCrypto. Returns `length` bytes as a Uint8Array.
+ * @param {Uint8Array} ikm
+ * @param {Uint8Array} salt
+ * @param {Uint8Array} info
+ * @param {number} [length=32]
+ */
+export async function hkdfSha256(ikm, salt, info, length = 32) {
+  const keyMaterial = await globalThis.crypto.subtle.importKey(
+    'raw',
+    ikm,
+    { name: 'HKDF' },
+    false,
+    ['deriveBits']
+  );
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt, info },
+    keyMaterial,
+    length * 8
+  );
+  return new Uint8Array(bits);
+}
+
+/**
+ * X25519 ECDH via tweetnacl's box.before. Returns 32 bytes.
+ */
+function ecdh(theirPublicB64, mySecretB64) {
+  return nacl.box.before(
+    naclUtil.decodeBase64(theirPublicB64),
+    naclUtil.decodeBase64(mySecretB64)
+  );
+}
+
+/**
+ * Derive the X3DH session key SK from four DH values.
+ * Per the Signal spec:
+ *   DH1 = ECDH(IK_A_priv, SPK_B_pub)
+ *   DH2 = ECDH(EK_A_priv, IK_B_pub)
+ *   DH3 = ECDH(EK_A_priv, SPK_B_pub)
+ *   DH4 = ECDH(EK_A_priv, OPK_B_pub)   // only if an OTP is consumed
+ * SK = HKDF-SHA256(ikm = DH1‖DH2‖DH3‖[DH4], salt = 32 zero bytes,
+ *                  info = "Kryptus-X3DH-v1"‖senderDeviceId‖recipientDeviceId)
+ */
+export async function x3dhSharedSecret({ dh1, dh2, dh3, dh4, senderDeviceId, recipientDeviceId }) {
+  const ikm = new Uint8Array(dh1.length + dh2.length + dh3.length + (dh4 ? dh4.length : 0));
+  ikm.set(dh1, 0);
+  ikm.set(dh2, dh1.length);
+  ikm.set(dh3, dh1.length + dh2.length);
+  if (dh4) ikm.set(dh4, dh1.length + dh2.length + dh3.length);
+
+  const salt = new Uint8Array(32); // 32 zero bytes
+  const info = new TextEncoder().encode(
+    `${X3DH_INFO_PREFIX}${senderDeviceId || ''}|${recipientDeviceId || ''}`
+  );
+  const sk = await hkdfSha256(ikm, salt, info, 32);
+  return naclUtil.encodeBase64(sk);
+}
+
+/**
+ * Initiator (Alice): given MY device keys + the peer's fetched bundle
+ * (with a one-time pre-key already consumed server-side), generate an ephemeral
+ * keypair and derive SK. Returns { sk, session } where session carries the
+ * receiver-facing material that must travel in the message envelope.
+ *
+ * @param {object} myKeys         keys.identityKey, keys.signedPreKey
+ * @param {object} peerBundle     { identityKey, signingKey, signedPreKey, oneTimePreKey }
+ * @param {{ senderDeviceId, recipientDeviceId }} ctx
+ */
+export async function x3dhInitiator(myKeys, peerBundle, { senderDeviceId, recipientDeviceId } = {}) {
+  const { identityKey, signedPreKey, signingKey } = peerBundle;
+  const oneTimePreKey = peerBundle.oneTimePreKey || null;
+
+  if (!identityKey || !signedPreKey || !signingKey) {
+    throw new Error('Peer bundle missing identity/signed-pre-key.');
+  }
+
+  // Verify the signed pre-key signature against the peer's signing key.
+  const spkBytes = naclUtil.decodeBase64(signedPreKey.publicKey);
+  const signingPub = naclUtil.decodeBase64(signingKey);
+  const sig = naclUtil.decodeBase64(signedPreKey.signature);
+  const ok = nacl.sign.detached.verify(spkBytes, sig, signingPub);
+  if (!ok) {
+    throw new Error('Signed pre-key signature verification failed (possible MITM).');
+  }
+
+  // Generate ephemeral keypair.
+  const ek = nacl.box.keyPair();
+  const ekPublicB64 = naclUtil.encodeBase64(ek.publicKey);
+  const ekSecretB64 = naclUtil.encodeBase64(ek.secretKey);
+
+  const dh1 = ecdh(signedPreKey.publicKey, myKeys.identityKey.secretKey); // IK_A_priv x SPK_B_pub
+  const dh2 = ecdh(identityKey, ekSecretB64);                              // EK_A_priv x IK_B_pub
+  const dh3 = ecdh(signedPreKey.publicKey, ekSecretB64);                   // EK_A_priv x SPK_B_pub
+  const dh4 = oneTimePreKey ? ecdh(oneTimePreKey.publicKey, ekSecretB64) : null;
+
+  const sk = await x3dhSharedSecret({
+    dh1,
+    dh2,
+    dh3,
+    dh4,
+    senderDeviceId,
+    recipientDeviceId,
+  });
+
+  return {
+    sk,
+    session: {
+      ephemeralKey: ekPublicB64,
+      signedPreKeyId: signedPreKey.keyId,
+      oneTimePreKeyId: oneTimePreKey ? oneTimePreKey.keyId : null,
+      kdfVersion: 1,
+      senderDeviceId,
+      recipientDeviceId,
+    },
+  };
+}
+
+/**
+ * Responder (Bob): recompute SK from the received envelope session material.
+ * Requires the SENDER's identity public key (fetched from the sender's device
+ * bundle) because DH1 uses the initiator's identity key.
+ *
+ * Responder computations (Signal spec):
+ *   DH1 = ECDH(SPK_B_priv, IK_A_pub)
+ *   DH2 = ECDH(IK_B_priv, EK_A_pub)
+ *   DH3 = ECDH(SPK_B_priv, EK_A_pub)
+ *   DH4 = ECDH(OPK_B_priv, EK_A_pub)   // if the OTP was used
+ *
+ * @param {object} myKeys             keys.identityKey, keys.signedPreKey, keys.oneTimePreKeys
+ * @param {object} session            { ephemeralKey, signedPreKeyId, oneTimePreKeyId, senderDeviceId, recipientDeviceId }
+ * @param {string} senderIdentityKeyB64  the initiator's identity public key
+ */
+export async function x3dhResponder(myKeys, session, senderIdentityKeyB64) {
+  const { ephemeralKey, signedPreKeyId, oneTimePreKeyId } = session;
+
+  if (!ephemeralKey || !signedPreKeyId) {
+    throw new Error('Envelope missing X3DH session material.');
+  }
+  if (!senderIdentityKeyB64) {
+    throw new Error('Missing sender identity key for X3DH responder.');
+  }
+
+  const mySpk = myKeys.signedPreKey;
+  if (mySpk.keyId !== signedPreKeyId) {
+    throw new Error(`Signed pre-key ${signedPreKeyId} is not this device's current pre-key.`);
+  }
+  const myOtp = myKeys.oneTimePreKeys?.find((k) => k.keyId === oneTimePreKeyId) || null;
+
+  const dh1 = ecdh(senderIdentityKeyB64, mySpk.secretKey);  // IK_A_pub x SPK_B_priv
+  const dh2 = ecdh(ephemeralKey, myKeys.identityKey.secretKey); // EK_A_pub x IK_B_priv
+  const dh3 = ecdh(ephemeralKey, mySpk.secretKey);           // EK_A_pub x SPK_B_priv
+  const dh4 = myOtp ? ecdh(ephemeralKey, myOtp.secretKey) : null;
+
+  return x3dhSharedSecret({
+    dh1,
+    dh2,
+    dh3,
+    dh4,
+    senderDeviceId: session.senderDeviceId,
+    recipientDeviceId: session.recipientDeviceId,
+  });
+}
+
+/**
+ * Derive the per-message subkey MK from the session key SK.
+ * info = "Kryptus-msg-v1"‖messageId — the messageId is sender-generated and known
+ * to both parties at encrypt/decrypt time (the approved plan used seq; seq is
+ * server-allocated AFTER encryption, so messageId is the practical equivalent).
+ */
+export async function deriveMessageKey(skBase64, messageId) {
+  const sk = naclUtil.decodeBase64(skBase64);
+  const info = new TextEncoder().encode(`${MSG_INFO_PREFIX}${messageId}`);
+  const mk = await hkdfSha256(sk, new Uint8Array(32), info, 32);
+  return naclUtil.encodeBase64(mk);
 }
 
 // ── Message Encryption / Decryption ──

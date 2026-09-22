@@ -12,6 +12,9 @@ import {
   signWithSigningKey,
   encryptPrivateKeys,
   decryptPrivateKeys,
+  x3dhInitiator,
+  x3dhResponder,
+  deriveMessageKey,
 } from '../crypto';
 import {
   ensureDeviceId,
@@ -127,6 +130,87 @@ describe('crypto service', () => {
     await expect(
       decryptPrivateKeys(encrypted, 'pw', { userId: 'alice', deviceId: 'dev2' })
     ).rejects.toThrow();
+  });
+
+  it('X3DH: initiator and responder derive the identical session key', async () => {
+    const alice = generateDeviceKeyBundle();
+    const bob = generateDeviceKeyBundle();
+
+    // Alice consumes one of Bob's one-time pre-keys.
+    const bobOtp = bob.privateKeys.oneTimePreKeys[0];
+    const peerBundle = {
+      identityKey: bob.publicBundle.identityKey,
+      signingKey: bob.publicBundle.signingKey,
+      signedPreKey: bob.publicBundle.signedPreKey,
+      oneTimePreKey: { keyId: bobOtp.keyId, publicKey: bobOtp.publicKey },
+    };
+
+    const initiator = await x3dhInitiator(
+      { identityKey: alice.privateKeys.identityKey },
+      peerBundle,
+      { senderDeviceId: 'alice-dev', recipientDeviceId: 'bob-dev' }
+    );
+
+    // Bob receives the session material and re-derives.
+    const responderSk = await x3dhResponder(
+      bob.privateKeys,
+      initiator.session,
+      alice.publicBundle.identityKey
+    );
+
+    expect(responderSk).toBe(initiator.sk);
+  });
+
+  it('X3DH: rejects a forged signed pre-key signature', async () => {
+    const alice = generateDeviceKeyBundle();
+    const bob = generateDeviceKeyBundle();
+    const attacker = generateSigningKeyPair();
+
+    const forgedBundle = {
+      identityKey: bob.publicBundle.identityKey,
+      signingKey: attacker.publicKey, // wrong signing key — signature won't verify
+      signedPreKey: bob.publicBundle.signedPreKey,
+      oneTimePreKey: null,
+    };
+
+    await expect(
+      x3dhInitiator(
+        { identityKey: alice.privateKeys.identityKey },
+        forgedBundle,
+        { senderDeviceId: 'a', recipientDeviceId: 'b' }
+      )
+    ).rejects.toThrow(/verification failed/);
+  });
+
+  it('X3DH: message round-trip with a per-message key (encrypt->decrypt)', async () => {
+    const alice = generateDeviceKeyBundle();
+    const bob = generateDeviceKeyBundle();
+    const bobOtp = bob.privateKeys.oneTimePreKeys[0];
+
+    const { sk, session } = await x3dhInitiator(
+      { identityKey: alice.privateKeys.identityKey },
+      {
+        identityKey: bob.publicBundle.identityKey,
+        signingKey: bob.publicBundle.signingKey,
+        signedPreKey: bob.publicBundle.signedPreKey,
+        oneTimePreKey: { keyId: bobOtp.keyId, publicKey: bobOtp.publicKey },
+      },
+      { senderDeviceId: 'a-dev', recipientDeviceId: 'b-dev' }
+    );
+
+    const responderSk = await x3dhResponder(
+      bob.privateKeys,
+      session,
+      alice.publicBundle.identityKey
+    );
+    expect(responderSk).toBe(sk);
+
+    // Encrypt with a messageId-derived key; decrypt with the same.
+    const mkeyA = await deriveMessageKey(sk, 'msg-123');
+    const mkeyB = await deriveMessageKey(responderSk, 'msg-123');
+
+    const { ciphertext, iv } = encryptMessage('x3dh message', mkeyA);
+    expect(decryptMessage(ciphertext, iv, mkeyB)).toBe('x3dh message');
   });
 });
 

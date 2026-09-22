@@ -98,8 +98,8 @@ export default function Chat() {
       // Establish session if needed (for decryption)
       await establishSession(senderId);
 
-      // Decrypt the message
-      const plaintext = await decrypt(senderId, ciphertext, iv);
+      // Decrypt the message (envelope carries X3DH session material when kdfVersion 1)
+      const plaintext = await decrypt(senderId, ciphertext, iv, data);
 
       const message = {
         id: messageId,
@@ -107,6 +107,11 @@ export default function Chat() {
         text: plaintext || '🔒 Unable to decrypt',
         ciphertext, // retained for the ciphertext-only cache (re-decrypt on open)
         iv,         // retained for the ciphertext-only cache
+        ephemeralKey: data.ephemeralKey,
+        signedPreKeyId: data.signedPreKeyId,
+        oneTimePreKeyId: data.oneTimePreKeyId,
+        kdfVersion: data.kdfVersion,
+        senderDeviceId: data.senderDeviceId,
         timestamp: createdAt || new Date().toISOString(),
         status: 'received',
         failed: !plaintext,
@@ -131,8 +136,8 @@ export default function Chat() {
         return prev;
       });
 
-      // Acknowledge the message
-      ackMessage(messageId);
+      // Acknowledge the message (per-envelope so delivery is tracked per-device)
+      ackMessage(messageId, data.envelopeId);
     });
 
     return unsubscribe;
@@ -185,7 +190,7 @@ export default function Chat() {
         if (data.messages && data.messages.length > 0) {
           for (const msg of data.messages) {
             await establishSession(msg.senderId);
-            const plaintext = await decrypt(msg.senderId, msg.ciphertext, msg.iv);
+            const plaintext = await decrypt(msg.senderId, msg.ciphertext, msg.iv, msg);
 
             // Dedup: skip if this logical messageId was already applied.
             setConversations((prev) => {
@@ -210,7 +215,7 @@ export default function Chat() {
               };
             });
 
-            ackMessage(msg.messageId);
+            ackMessage(msg.messageId, msg.envelopeId);
           }
         }
       } catch (err) {
@@ -239,7 +244,7 @@ export default function Chat() {
           const decryptedMessages = [];
 
           for (const msg of data.messages) {
-            const plaintext = await decrypt(contact._id, msg.ciphertext, msg.iv);
+            const plaintext = await decrypt(contact._id, msg.ciphertext, msg.iv, msg);
 
             decryptedMessages.push({
               id: msg.messageId,
@@ -286,15 +291,23 @@ export default function Chat() {
       const messageId = generateId();
 
       try {
-        const { ciphertext, iv } = await encrypt(activeContact._id, text.trim());
-        sendMessage(activeContact._id, messageId, ciphertext, iv);
+        // encrypt returns { ciphertext, iv, messageId, session } (X3DH) — the
+        // session material travels in the envelope for the recipient to decrypt.
+        const { ciphertext, iv, messageId: envMsgId, session } = await encrypt(activeContact._id, text.trim());
+        const outboundMessageId = envMsgId || messageId;
+        sendMessage(activeContact._id, outboundMessageId, {
+          ciphertext,
+          iv,
+          ...(session || {}),
+        });
 
         const message = {
-          id: messageId,
+          id: outboundMessageId,
           senderId: user._id,
           text: text.trim(),
           ciphertext,
           iv,
+          ...(session || {}),
           timestamp: new Date().toISOString(),
           status: 'sent',
         };

@@ -9,6 +9,9 @@ import {
   computeFingerprint,
   encryptPrivateKeys,
   decryptPrivateKeys,
+  x3dhInitiator,
+  x3dhResponder,
+  deriveMessageKey,
 } from '../services/crypto';
 import {
   ensureDeviceId,
@@ -283,35 +286,27 @@ export function CryptoProvider({ children }) {
   }, [initializeKeys, setInitializeKeys]);
 
   /**
-   * getPeerPublicKey — fetch (and cache in memory) a peer device's identity key.
-   * Uses the v1 keys routes so we can address per-device.
+   * Fetch (and cache in memory) a peer device's full key bundle.
+   * Consumes one one-time pre-key per fetch (atomic on the server).
    */
-  const getPeerPublicKey = useCallback(
-    async (peerId, peerDeviceId) => {
-      if (peerDeviceId && peerPublicKeysRef.current[peerDeviceId]) {
-        return peerPublicKeysRef.current[peerDeviceId];
-      }
+  const getPeerBundle = useCallback(async (peerId, peerDeviceId) => {
+    if (peerDeviceId && peerPublicKeysRef.current[peerDeviceId]) {
+      return peerPublicKeysRef.current[peerDeviceId];
+    }
 
-      if (peerDeviceId) {
-        const bundle = await api.fetchPeerDeviceBundle(peerId, peerDeviceId);
-        if (!bundle || !bundle.identityKey) return null;
-        peerPublicKeysRef.current[peerDeviceId] = bundle.identityKey;
-        return bundle.identityKey;
-      }
-
-      // Fallback (no deviceId): pick the peer's most recently used device.
-      const list = await api.fetchPeerDevices(peerId);
-      if (!list || !list.devices || list.devices.length === 0) return null;
-      const chosen = list.devices[0];
-      peerPublicKeysRef.current[chosen.deviceId] = chosen.identityKey;
-      return chosen.identityKey;
-    },
-    []
-  );
+    const bundle = await api.fetchPeerDeviceBundle(peerId, peerDeviceId);
+    if (!bundle || !bundle.identityKey) {
+      console.error('[Crypto] Could not fetch peer device bundle:', peerId, peerDeviceId);
+      return null;
+    }
+    if (peerDeviceId) {
+      peerPublicKeysRef.current[peerDeviceId] = bundle;
+    }
+    return bundle;
+  }, []);
 
   /**
-   * getSharedSecret — derive the shared secret from (myDevice secret + peer public).
-   * Identity ECDH for Phase 2; X3DH lands in Phase 4.
+   * getSharedSecret — legacy identity ECDH (kdfVersion 0), kept for old messages.
    */
   const getSharedSecret = useCallback(
     async (peerId, peerDeviceId) => {
@@ -324,48 +319,128 @@ export function CryptoProvider({ children }) {
         console.error('[Crypto] No private keys in memory for user:', user?._id);
         return null;
       }
-      const peerPub = await getPeerPublicKey(peerId, peerDeviceId);
-      if (!peerPub) return null;
-      return performKeyExchange(keys.identityKey.secretKey, peerPub);
+      const bundle = await getPeerBundle(peerId, peerDeviceId);
+      if (!bundle) return null;
+      return performKeyExchange(keys.identityKey.secretKey, bundle.identityKey);
     },
-    [privateKeys, user, deviceId, getPeerPublicKey]
+    [privateKeys, user, deviceId, getPeerBundle]
   );
 
   const establishSession = useCallback(
     async (peerId, peerDeviceId) => {
-      await getPeerPublicKey(peerId, peerDeviceId);
+      await getPeerBundle(peerId, peerDeviceId);
     },
-    [getPeerPublicKey]
+    [getPeerBundle]
   );
 
-  /** encrypt — encrypt plaintext for peerId using the derived shared secret. */
+  /** The active device's private keys (from memory). */
+  const resolveMyKeys = useCallback(() => {
+    let keys = privateKeys;
+    if (!keys && user && deviceId) {
+      keys = loadKeysFromMemory(user._id, deviceId);
+      if (keys) setPrivateKeys(keys);
+    }
+    return keys;
+  }, [privateKeys, user, deviceId]);
+
+  /**
+   * encrypt — X3DH encrypt for peerId's device.
+   * Returns { ciphertext, iv, session } where session is the receiver-facing
+   * X3DH material (ephemeralKey, signedPreKeyId, oneTimePreKeyId, kdfVersion,
+   * senderDeviceId, recipientDeviceId). If the peer has no bundle (legacy
+   * peer), falls back to identity ECDH.
+   */
   const encrypt = useCallback(
     async (peerId, plaintext, peerDeviceId) => {
-      const secret = await getSharedSecret(peerId, peerDeviceId);
-      if (!secret) throw new Error('Could not establish secure session with peer.');
-      return encryptMessage(plaintext, secret);
+      const keys = resolveMyKeys();
+      if (!keys) throw new Error('No encryption keys in memory.');
+
+      const peerBundle = await getPeerBundle(peerId, peerDeviceId);
+      if (!peerBundle) throw new Error('Could not establish secure session with peer.');
+
+      const senderDeviceId = deviceId || 'legacy';
+      const recipientDeviceId = peerDeviceId || null;
+
+      // X3DH (kdfVersion 1) when we have a signed pre-key + our own signed pre-key.
+      if (keys.signedPreKey && keys.signedPreKey.secretKey) {
+        const { sk, session } = await x3dhInitiator(
+          { identityKey: keys.identityKey, signedPreKey: keys.signedPreKey },
+          peerBundle,
+          { senderDeviceId, recipientDeviceId }
+        );
+        const msgId = crypto.randomUUID();
+        const mkey = await deriveMessageKey(sk, msgId);
+        const { ciphertext, iv } = encryptMessage(plaintext, mkey);
+        return { ciphertext, iv, messageId: msgId, session };
+      }
+
+      // Legacy fallback: identity ECDH.
+      const secret = performKeyExchange(keys.identityKey.secretKey, peerBundle.identityKey);
+      const { ciphertext, iv } = encryptMessage(plaintext, secret);
+      return { ciphertext, iv, session: { kdfVersion: 0 } };
     },
-    [getSharedSecret]
+    [resolveMyKeys, getPeerBundle, deviceId]
   );
 
-  /** decrypt — decrypt ciphertext from peerId; retries with a fresh key once. */
+  /**
+   * decrypt — decrypt ciphertext from peerId's device.
+   * Uses X3DH (kdfVersion 1) when session material is present; falls back to
+   * identity ECDH (kdfVersion 0). Retries once with a fresh peer bundle.
+   */
   const decrypt = useCallback(
-    async (peerId, ciphertext, iv, peerDeviceId) => {
-      const secret = await getSharedSecret(peerId, peerDeviceId);
-      if (!secret) {
-        console.error('[Crypto] No shared secret — cannot decrypt from peer:', peerId);
+    async (peerId, ciphertext, iv, envelope = {}) => {
+      const keys = resolveMyKeys();
+      if (!keys) {
+        console.error('[Crypto] No private keys in memory — cannot decrypt from peer:', peerId);
         return null;
       }
+
+      const kdfVersion = envelope.kdfVersion ?? 0;
+
+      if (kdfVersion === 1 && envelope.ephemeralKey && envelope.signedPreKeyId != null) {
+        // X3DH responder path — DH1 needs the SENDER's identity public key.
+        try {
+          const senderBundle = await getPeerBundle(peerId, envelope.senderDeviceId || null);
+          const senderIdentityKey = senderBundle ? senderBundle.identityKey : null;
+          if (!senderIdentityKey) {
+            throw new Error('Could not resolve sender identity key for X3DH decrypt.');
+          }
+          const sk = await x3dhResponder(
+            keys,
+            {
+              ephemeralKey: envelope.ephemeralKey,
+              signedPreKeyId: envelope.signedPreKeyId,
+              oneTimePreKeyId: envelope.oneTimePreKeyId ?? null,
+              senderDeviceId: envelope.senderDeviceId || 'legacy',
+              recipientDeviceId: deviceId || 'legacy',
+            },
+            senderIdentityKey
+          );
+          const mkey = await deriveMessageKey(sk, envelope.messageId || 'msg');
+          return decryptMessage(ciphertext, iv, mkey);
+        } catch (err) {
+          console.error('[Crypto] X3DH decrypt failed:', err.message);
+          // fall through to identity-ECDH fallback
+        }
+      }
+
+      // Legacy identity ECDH.
+      const secret = await getSharedSecret(peerId, envelope.senderDeviceId || null);
+      if (!secret) return null;
       const result = decryptMessage(ciphertext, iv, secret);
       if (result !== null) return result;
 
-      // Retry with a fresh peer key (peer may have rotated).
-      if (peerDeviceId) delete peerPublicKeysRef.current[peerDeviceId];
-      const freshSecret = await getSharedSecret(peerId, peerDeviceId);
-      if (!freshSecret) return null;
-      return decryptMessage(ciphertext, iv, freshSecret);
+      // Retry with a fresh peer bundle.
+      const fresh = await getPeerBundle(peerId, envelope.senderDeviceId || null);
+      if (fresh) {
+        delete peerPublicKeysRef.current[envelope.senderDeviceId || peerId];
+        const freshSecret = await getSharedSecret(peerId, envelope.senderDeviceId || null);
+        if (!freshSecret) return null;
+        return decryptMessage(ciphertext, iv, freshSecret);
+      }
+      return null;
     },
-    [getSharedSecret]
+    [resolveMyKeys, getSharedSecret, getPeerBundle, deviceId]
   );
 
   const getFingerprint = useCallback(
@@ -376,11 +451,11 @@ export function CryptoProvider({ children }) {
         if (keys) setPrivateKeys(keys);
       }
       if (!keys) return null;
-      const peerPub = await getPeerPublicKey(peerId, peerDeviceId);
-      if (!peerPub) return null;
-      return computeFingerprint(keys.identityKey.publicKey, peerPub);
+      const bundle = await getPeerBundle(peerId, peerDeviceId);
+      if (!bundle || !bundle.identityKey) return null;
+      return computeFingerprint(keys.identityKey.publicKey, bundle.identityKey);
     },
-    [privateKeys, user, deviceId, getPeerPublicKey]
+    [privateKeys, user, deviceId, getPeerBundle]
   );
 
   /**

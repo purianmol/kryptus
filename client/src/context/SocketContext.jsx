@@ -119,21 +119,21 @@ export function SocketProvider({ children }) {
     };
   }, [user]);
 
-  // ── Send message (encrypted payload) ──
+  // ── Send message (encrypted payload + X3DH session material) ──
   const sendMessage = useCallback(
-    (recipientId, messageId, ciphertext, iv) => {
+    (recipientId, messageId, payload) => {
       if (socket && connected) {
-        socket.emit('send_message', { recipientId, messageId, ciphertext, iv });
+        socket.emit('send_message', { recipientId, messageId, ...payload });
       }
     },
     [socket, connected]
   );
 
-  // ── Acknowledge message receipt ──
+  // ── Acknowledge message receipt (per-envelope, so delivery is per-device) ──
   const ackMessage = useCallback(
-    (messageId) => {
+    (messageId, envelopeId) => {
       if (socket && connected) {
-        socket.emit('msg_ack', { messageId });
+        socket.emit('msg_ack', { messageId, envelopeId });
       }
     },
     [socket, connected]
