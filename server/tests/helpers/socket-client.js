@@ -14,7 +14,7 @@ function connectClient(url, token) {
   return ioClient(base, {
     transports: ['websocket'],
     reconnection: false,
-    auth: { token },
+    auth: { token, deviceId: crypto.randomUUID(), protoVersion: 1 },
     timeout: 5000,
   });
 }

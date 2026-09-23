@@ -16,7 +16,8 @@ export function SocketProvider({ children }) {
   const [socket, setSocket] = useState(null);
   const [connected, setConnected] = useState(false);
   const [reconnecting, setReconnecting] = useState(false);
-  const [onlineUsers, setOnlineUsers] = useState([]);
+  const [onlineUsers, setOnlineUsers] = useState([]); // userId array (backward-compat)
+  const [onlineDevices, setOnlineDevices] = useState({}); // userId -> [deviceIds]
   const messageListenersRef = useRef([]);
   const deliveryListenersRef = useRef([]);
   const typingListenersRef = useRef([]);
@@ -30,10 +31,16 @@ export function SocketProvider({ children }) {
     const token = localStorage.getItem('accessToken');
     if (!token) return;
 
+    // Phase 5: bind this device in the handshake; persist a stable deviceId.
+    const deviceId = localStorage.getItem(`kryptus_device_${user._id}`) || crypto.randomUUID();
+    if (!localStorage.getItem(`kryptus_device_${user._id}`)) {
+      localStorage.setItem(`kryptus_device_${user._id}`, deviceId);
+    }
+
     const socketUrl = import.meta.env.VITE_API_URL || '/';
 
     const newSocket = io(socketUrl, {
-      auth: { token },
+      auth: { token, deviceId, protoVersion: 1 },
       reconnection: true,
       reconnectionAttempts: 10,
       reconnectionDelay: 1000,
@@ -75,8 +82,16 @@ export function SocketProvider({ children }) {
       setReconnecting(false);
     });
 
-    newSocket.on('users_online', (userIds) => {
-      setOnlineUsers(userIds);
+    newSocket.on('users_online', (presence) => {
+      // Phase 5 shape: { userId: [deviceIds] }. Legacy shape (array of userIds)
+      // is also accepted for backward compatibility during rollout.
+      if (Array.isArray(presence)) {
+        setOnlineDevices({});
+        setOnlineUsers(presence);
+      } else {
+        setOnlineDevices(presence || {});
+        setOnlineUsers(Object.keys(presence || {}));
+      }
     });
 
     newSocket.on('receive_message', (data) => {
@@ -91,6 +106,14 @@ export function SocketProvider({ children }) {
       deliveryListenersRef.current.forEach((listener) =>
         listener({ ...data, type: 'sent' })
       );
+    });
+
+    newSocket.on('device_added', (data) => {
+      console.log('📱 New device registered:', data.deviceId);
+    });
+
+    newSocket.on('device_revoked', (data) => {
+      console.warn('⛔ Device revoked:', data.deviceId);
     });
 
     newSocket.on('typing_start', (data) => {

@@ -24,14 +24,71 @@ const { runInTransaction } = require('../utils/transaction');
  * and dedup primitives are live from Phase 0.
  */
 
-// In-memory connection registry: Map<userId, socketId>
+// In-memory connection registry: Map<userId, Map<deviceId, Set<socketId>>>
 const connectionRegistry = new Map();
+const MIN_PROTO_VERSION = 1;
 
 /**
- * Get array of currently online user IDs
+ * Get the online presence map: userId -> array of online deviceIds.
  */
 function getOnlineUsers() {
-  return Array.from(connectionRegistry.keys());
+  const out = {};
+  for (const [userId, devices] of connectionRegistry) {
+    out[userId] = Array.from(devices.keys());
+  }
+  return out;
+}
+
+/**
+ * Register a socket under (userId, deviceId).
+ */
+function registerSocket(socket) {
+  const { userId, deviceId } = socket;
+  if (!connectionRegistry.has(userId)) connectionRegistry.set(userId, new Map());
+  const devices = connectionRegistry.get(userId);
+  if (!devices.has(deviceId)) devices.set(deviceId, new Set());
+  devices.get(deviceId).add(socket.id);
+}
+
+/**
+ * Remove a socket from the registry.
+ */
+function unregisterSocket(socket) {
+  const { userId, deviceId } = socket;
+  const devices = connectionRegistry.get(userId);
+  if (!devices) return;
+  const sockets = devices.get(deviceId);
+  if (sockets) {
+    sockets.delete(socket.id);
+    if (sockets.size === 0) devices.delete(deviceId);
+  }
+  if (devices.size === 0) connectionRegistry.delete(userId);
+}
+
+/**
+ * Presence batching: coalesce users_online broadcasts (1s) and debounce
+ * lastSeenAt writes (30s) to avoid broadcast storms / DB churn.
+ */
+let presenceBroadcastTimer = null;
+let lastSeenTimers = new Map(); // userId -> timer
+
+function schedulePresenceBroadcast(io) {
+  if (presenceBroadcastTimer) return;
+  presenceBroadcastTimer = setTimeout(() => {
+    presenceBroadcastTimer = null;
+    io.emit('users_online', getOnlineUsers());
+  }, 1000);
+}
+
+function debounceLastSeen(userId) {
+  if (lastSeenTimers.has(userId)) return;
+  lastSeenTimers.set(
+    userId,
+    setTimeout(async () => {
+      lastSeenTimers.delete(userId);
+      await User.findByIdAndUpdate(userId, { lastSeenAt: new Date() }).catch(() => {});
+    }, 30000)
+  );
 }
 
 /**
@@ -42,18 +99,43 @@ function conversationKey(a, b) {
   return `${x}:${y}`;
 }
 
+// Store the io instance so REST routes can emit socket events (device events).
+let gatewayIo = null;
+
+/**
+ * Emit a device event to ALL sockets of a user EXCEPT the one identified by
+ * `exceptSocketId` (the registering/revoking socket itself).
+ */
+function emitDeviceEvent(userId, exceptSocketId, event, payload) {
+  if (!gatewayIo) return;
+  const devices = connectionRegistry.get(userId);
+  if (!devices) return;
+  for (const sockets of devices.values()) {
+    for (const socketId of sockets) {
+      if (socketId === exceptSocketId) continue;
+      gatewayIo.to(socketId).emit(event, payload);
+    }
+  }
+}
+
 /**
  * Initialize Socket.io gateway on the given io instance
  */
 function initializeGateway(io) {
+  gatewayIo = io;
   // ── Authentication middleware ──
   // Verify JWT before allowing WebSocket connection. Accepts the current or
-  // the previous (rotation) secret.
+  // the previous (rotation) secret. Also binds deviceId + protoVersion.
   io.use((socket, next) => {
     const token = socket.handshake.auth.token;
+    const deviceId = socket.handshake.auth.deviceId || null;
+    const protoVersion = socket.handshake.auth.protoVersion || 0;
 
     if (!token) {
       return next(new Error('Authentication required.'));
+    }
+    if (protoVersion < MIN_PROTO_VERSION) {
+      return next(new Error('upgrade_required'));
     }
 
     let decoded = null;
@@ -73,18 +155,20 @@ function initializeGateway(io) {
 
     socket.userId = decoded.userId;
     socket.username = decoded.username;
+    socket.deviceId = deviceId;
     next();
   });
 
   io.on('connection', (socket) => {
-    const { userId, username } = socket;
-    console.log(`🟢 Connected: ${username} (${userId})`);
+    const { userId, username, deviceId } = socket;
+    console.log(`🟢 Connected: ${username} (${userId}) device=${deviceId || '?'}`);
 
-    // ── Register connection ──
-    connectionRegistry.set(userId, socket.id);
+    // ── Register connection (multi-device) ──
+    registerSocket(socket);
 
-    // Broadcast updated online users to all clients
-    io.emit('users_online', getOnlineUsers());
+    // Debounced lastSeen write + batched presence broadcast.
+    debounceLastSeen(userId);
+    schedulePresenceBroadcast(io);
 
     // ── send_message handler (registered FIRST so emits are never missed) ──
     socket.on('send_message', async (data) => {
@@ -164,24 +248,29 @@ function initializeGateway(io) {
           return { seq };
         });
 
-        // ── Relay only AFTER durable write ──
-        const recipientSocketId = connectionRegistry.get(recipientId);
-        if (recipientSocketId) {
-          io.to(recipientSocketId).emit('receive_message', {
-            messageId,
-            seq,
-            envelopeId,
-            senderId: userId,
-            senderDeviceId: senderDeviceId || 'legacy',
-            recipientDeviceId: recipientDeviceId || null,
-            ciphertext,
-            iv,
-            ephemeralKey: ephemeralKey || undefined,
-            signedPreKeyId: signedPreKeyId || undefined,
-            oneTimePreKeyId: oneTimePreKeyId || undefined,
-            kdfVersion: kdfVersion || 0,
-            createdAt: new Date(),
-          });
+    // ── send_message relay (AFTER durable write) ──
+        // Fan out to ALL of the recipient's online devices (Phase 5 §7.2).
+        const recipientDevices = connectionRegistry.get(recipientId);
+        if (recipientDevices) {
+          for (const sockets of recipientDevices.values()) {
+            for (const socketId of sockets) {
+              io.to(socketId).emit('receive_message', {
+                messageId,
+                seq,
+                envelopeId,
+                senderId: userId,
+                senderDeviceId: senderDeviceId || 'legacy',
+                recipientDeviceId: recipientDeviceId || null,
+                ciphertext,
+                iv,
+                ephemeralKey: ephemeralKey || undefined,
+                signedPreKeyId: signedPreKeyId || undefined,
+                oneTimePreKeyId: oneTimePreKeyId || undefined,
+                kdfVersion: kdfVersion || 0,
+                createdAt: new Date(),
+              });
+            }
+          }
         }
 
         // Confirm to sender that message was durably accepted
@@ -210,12 +299,16 @@ function initializeGateway(io) {
         );
 
         if (envelope) {
-          // Notify sender that the message was delivered
+          // Notify sender that the message was delivered (all sender devices).
           const logical = await LogicalMessage.findById(messageId).lean();
           if (logical) {
-            const senderSocketId = connectionRegistry.get(logical.senderId.toString());
-            if (senderSocketId) {
-              io.to(senderSocketId).emit('msg_delivered', { messageId, envelopeId: envId });
+            const senderDevices = connectionRegistry.get(logical.senderId.toString());
+            if (senderDevices) {
+              for (const sockets of senderDevices.values()) {
+                for (const socketId of sockets) {
+                  io.to(socketId).emit('msg_delivered', { messageId, envelopeId: envId });
+                }
+              }
             }
           }
         }
@@ -227,38 +320,46 @@ function initializeGateway(io) {
     // ── typing indicators ──
     socket.on('typing_start', (data) => {
       const { recipientId } = data;
-      const recipientSocketId = connectionRegistry.get(recipientId);
-      if (recipientSocketId) {
-        io.to(recipientSocketId).emit('typing_start', { userId });
+      const recipientDevices = connectionRegistry.get(recipientId);
+      if (recipientDevices) {
+        for (const sockets of recipientDevices.values()) {
+          for (const socketId of sockets) {
+            io.to(socketId).emit('typing_start', { userId });
+          }
+        }
       }
     });
 
     socket.on('typing_stop', (data) => {
       const { recipientId } = data;
-      const recipientSocketId = connectionRegistry.get(recipientId);
-      if (recipientSocketId) {
-        io.to(recipientSocketId).emit('typing_stop', { userId });
+      const recipientDevices = connectionRegistry.get(recipientId);
+      if (recipientDevices) {
+        for (const sockets of recipientDevices.values()) {
+          for (const socketId of sockets) {
+            io.to(socketId).emit('typing_stop', { userId });
+          }
+        }
       }
     });
 
     // ── disconnect handler ──
     socket.on('disconnect', async () => {
-      console.log(`🔴 Disconnected: ${username} (${userId})`);
+      console.log(`🔴 Disconnected: ${username} (${userId}) device=${deviceId || '?'}`);
 
-      connectionRegistry.delete(userId);
+      unregisterSocket(socket);
 
-      // Update last seen (best-effort; connection may already be tearing down)
-      await User.findByIdAndUpdate(userId, { lastSeenAt: new Date() }).catch(() => {});
-
-      // Broadcast updated online users
-      io.emit('users_online', getOnlineUsers());
+      // Debounced lastSeen write + batched presence broadcast.
+      debounceLastSeen(userId);
+      schedulePresenceBroadcast(io);
     });
 
     // ── Flush queued messages on connect (fire-and-forget, AFTER handlers) ──
+    // Only this connecting device's envelopes are flushed.
     (async () => {
       try {
         const queuedEnvelopes = await MessageEnvelope.find({
           recipientId: userId,
+          recipientDeviceId: deviceId || null,
           status: 'QUEUED',
         })
           .sort({ createdAt: 1, _id: 1 })
@@ -298,4 +399,4 @@ function initializeGateway(io) {
   });
 }
 
-module.exports = { initializeGateway, getOnlineUsers };
+module.exports = { initializeGateway, getOnlineUsers, emitDeviceEvent };

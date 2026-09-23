@@ -10,6 +10,7 @@ const {
   validateKeyBundle,
   validateEncryptedBackup,
 } = require('../utils/keyValidation');
+const { emitDeviceEvent } = require('../socket/gateway');
 
 /**
  * POST /api/v1/devices
@@ -90,6 +91,9 @@ router.post('/', authenticate, async (req, res) => {
       fallback.deviceTokenHash = deviceTokenHash;
       await fallback.save();
     }
+
+    // Notify the user's OTHER devices that a new device joined.
+    emitDeviceEvent(req.user.userId, null, 'device_added', { deviceId });
 
     res.status(201).json({
       message: 'Device registered successfully.',
@@ -239,6 +243,9 @@ router.delete('/:deviceId', authenticate, async (req, res) => {
       { userId: req.user.userId, deviceId, revoked: false },
       { $set: { revoked: true, revokedReason: 'device_revoked' } }
     );
+
+    // Notify the user's OTHER devices that this device was revoked.
+    emitDeviceEvent(req.user.userId, null, 'device_revoked', { deviceId });
 
     res.json({ message: 'Device revoked successfully.', deviceId });
   } catch (error) {
