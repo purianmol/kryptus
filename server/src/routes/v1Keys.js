@@ -3,6 +3,33 @@ const router = express.Router();
 const authenticate = require('../middleware/authenticate');
 const DeviceBundle = require('../models/DeviceBundle');
 const { isUuid } = require('../utils/keyValidation');
+const { backupLimiter } = require('../middleware/rateLimit');
+
+/**
+ * GET /api/v1/keys/backup
+ * Fetch the authenticated user's encrypted private-key backup.
+ * Rate-limited (per IP+userId) to blunt brute-force of the recovery passphrase.
+ */
+router.get('/backup', authenticate, backupLimiter, async (req, res) => {
+  try {
+    const device = await DeviceBundle.findOne(
+      { userId: req.user.userId, revokedAt: null },
+      'encryptedPrivateKeyBackup'
+    )
+      .sort({ createdAt: -1 })
+      .lean();
+
+    const backup = device && device.encryptedPrivateKeyBackup;
+    if (!backup || !backup.ciphertext) {
+      return res.status(404).json({ error: 'No encrypted key backup found.' });
+    }
+
+    res.json({ encryptedPrivateKeyBackup: backup });
+  } catch (error) {
+    console.error('V1 backup fetch error:', error);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
 
 /**
  * GET /api/v1/keys/me

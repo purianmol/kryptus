@@ -27,4 +27,15 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
 });
 
-module.exports = { authLimiter, keyUploadLimiter, apiLimiter };
+// Backup-fetch brute-force protection: encrypted backups are fetchable by
+// authenticated users; this caps online brute-force of the passphrase.
+const backupLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20, // 20 backup fetches / 15 min / (IP,userId) pair
+  keyGenerator: (req) => `${req.ip}|${req.user?.userId || 'anon'}`,
+  message: { error: 'Too many backup fetch attempts. Please try again later.' },
+  standardHeaders: true,
+  legacyHeaders: false,
+});
+
+module.exports = { authLimiter, keyUploadLimiter, apiLimiter, backupLimiter };

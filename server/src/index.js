@@ -11,7 +11,8 @@ const { Server } = require('socket.io');
 const connectDB = require('./config/db');
 const { assertEnv } = require('./config/env');
 const { initializeGateway } = require('./socket/gateway');
-const { authLimiter, keyUploadLimiter, apiLimiter } = require('./middleware/rateLimit');
+const { authLimiter, keyUploadLimiter, apiLimiter, backupLimiter } = require('./middleware/rateLimit');
+const { securityHeaders } = require('./middleware/securityHeaders');
 
 // Fail fast on weak/missing secrets or a non-replica-set URI in production.
 assertEnv();
@@ -45,6 +46,7 @@ const io = new Server(server, {
 
 // ── Middleware ──
 app.set('trust proxy', 1); // Trust first proxy for correct IP logging / rate limiting
+app.use(securityHeaders); // CSP + anti-sniffing headers (Phase 6)
 app.use(pinoHttp({ logger })); // Request logging with req.id (child loggers per request)
 app.use(cors({
   origin: process.env.CLIENT_URL || 'http://localhost:5173',
