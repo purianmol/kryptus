@@ -582,7 +582,6 @@ export default function Chat() {
             <h3>Welcome to Kryptus</h3>
             <p>
               Select a contact to start an end-to-end encrypted conversation.
-              Your messages are secured with military-grade encryption.
             </p>
           </div>
         )}

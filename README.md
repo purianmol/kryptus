@@ -28,7 +28,6 @@
 - [Security Controls](#security-controls)
 - [Getting Started](#getting-started)
 - [Deployment](#deployment)
-- [License](#license)
 
 ---
 
@@ -682,12 +681,6 @@ npm test
 # 4. Open MongoDB Compass → MessageEnvelope collection — verify all content is opaque ciphertext
 # 5. Compare safety numbers on both sides — they should match exactly
 ```
-
----
-
-## License
-
-ISC
 
 ---
 
