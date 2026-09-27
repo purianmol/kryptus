@@ -133,6 +133,7 @@ export function CryptoProvider({ children }) {
         });
 
         await api.registerDevice({
+          deviceId: myDeviceId, // server requires the UUIDv4 (POST /v1/devices)
           ...publicBundle,
           encryptedPrivateKeyBackup: encryptedBackup,
         }).then((res) => {
