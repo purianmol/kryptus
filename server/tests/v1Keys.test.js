@@ -68,6 +68,7 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
       .set('Authorization', `Bearer ${u.accessToken}`);
 
     expect(res.statusCode).toBe(200);
+    expect(res.headers['cache-control']).toBe('no-store'); // stale 304s must not pin a device to 'new_device_join'
     expect(res.body.devices).toHaveLength(2);
     const ids = res.body.devices.map((d) => d.deviceId);
     expect(ids).toContain(devA.deviceId);

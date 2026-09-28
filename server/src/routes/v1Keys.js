@@ -5,6 +5,14 @@ const DeviceBundle = require('../models/DeviceBundle');
 const { isUuid } = require('../utils/keyValidation');
 const { backupLimiter } = require('../middleware/rateLimit');
 
+// These endpoints are user- and state-specific (one even consumes a one-time
+// pre-key). Browsers/proxies must not cache or revalidate them — otherwise a
+// stale 304 can report "no devices" after a device was just registered.
+router.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+
 /**
  * GET /api/v1/keys/backup
  * Fetch the authenticated user's encrypted private-key backup.

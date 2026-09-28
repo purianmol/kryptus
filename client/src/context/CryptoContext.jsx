@@ -88,6 +88,13 @@ export function CryptoProvider({ children }) {
       .fetchOwnDevicesV1()
       .then((data) => {
         if (!data) return;
+        // On signup, initializeKeys() registers this device concurrently.
+        // Don't let this (possibly cached) device check clobber its result.
+        if (busyRef.current) return;
+        if (loadKeysFromMemory(userId, myDeviceId)) {
+          setRestoreState('done');
+          return;
+        }
         const myDevice = data.devices.find((d) => d.deviceId === myDeviceId);
         if (!myDevice) {
           // This browser isn't registered yet → join (fresh device).
@@ -115,13 +122,16 @@ export function CryptoProvider({ children }) {
    * @param {string} passphrase
    */
   const registerDeviceWithPassphrase = useCallback(
-    async (passphrase) => {
-      if (!user || busyRef.current) return;
+    async (passphrase, account = user) => {
+      // During signup AuthContext calls initializeKeys() immediately after
+      // setUser(), before this provider re-renders, so `user` here is still
+      // null. Callers that already have the user pass it explicitly.
+      if (!account || busyRef.current) return;
       busyRef.current = true;
       setRestoreState('restoring');
       setRestoreError(null);
       try {
-        const userId = user._id;
+        const userId = account._id;
         const myDeviceId = ensureDeviceId(userId);
 
         const { publicBundle, privateKeys: newKeys } = generateDeviceKeyBundle();
@@ -270,8 +280,8 @@ export function CryptoProvider({ children }) {
     async (activeUser = user, passphrase = null) => {
       if (!activeUser) return;
       if (passphrase) {
-        // Re-run the join flow under the active user.
-        await registerDeviceWithPassphrase(passphrase);
+        // Re-run the join flow under the active user (not the stale context user).
+        await registerDeviceWithPassphrase(passphrase, activeUser);
       } else {
         // No passphrase known (e.g. session restore) — let the unlock flow run.
         setRestoreState('checking');
@@ -475,6 +485,7 @@ export function CryptoProvider({ children }) {
         privateKeys,
         restoreState,
         restoreError,
+        setRestoreState,
         initializeKeys,
         registerDeviceWithPassphrase,
         restoreKeysWithPassphrase,

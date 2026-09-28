@@ -8,6 +8,7 @@ import MessageList from '../components/MessageList';
 import MessageInput from '../components/MessageInput';
 import SafetyNumber from '../components/SafetyNumber';
 import AddFriendPanel from '../components/AddFriendPanel';
+import KeyRestoreModal from '../components/KeyRestoreModal';
 import { toCiphertextCache, fromCiphertextCache } from '../utils/conversationCache';
 
 // UUIDv4 from the Web Crypto API — cryptographically random (replaces Math.random-based generator)
@@ -19,7 +20,7 @@ export default function Chat() {
   const { user, logout } = useAuth();
   const {
     encrypt, decrypt, establishSession,
-    restoreState, restoreError,
+    restoreState, restoreError, setRestoreState,
     restoreKeysWithPassphrase, registerDeviceWithPassphrase,
   } = useCrypto();
   const { connected, reconnecting, onlineUsers, sendMessage, ackMessage, onMessage, onDelivery, onTyping, emitTyping } = useSocket();
