@@ -54,6 +54,8 @@ export function CryptoProvider({ children }) {
 
   // In-memory peer public-key cache (never persisted).
   const peerPublicKeysRef = useRef({});
+  // Resolved deviceId for each peer (UI only knows the peer's userId).
+  const peerDeviceRef = useRef({});
   // Guard against double key generation/registration.
   const busyRef = useRef(false);
 
@@ -297,24 +299,51 @@ export function CryptoProvider({ children }) {
   }, [initializeKeys, setInitializeKeys]);
 
   /**
+   * Resolve which peer device to talk to. UI callers only know the peer's
+   * userId, but the per-device key routes require a UUIDv4 deviceId.
+   */
+  const resolvePeerDeviceId = useCallback(async (peerId, peerDeviceId) => {
+    if (peerDeviceId) {
+      peerDeviceRef.current[peerId] = peerDeviceId;
+      return peerDeviceId;
+    }
+    if (peerDeviceRef.current[peerId]) return peerDeviceRef.current[peerId];
+
+    try {
+      const data = await api.fetchPeerDevices(peerId);
+      // /:userId/devices is sorted by lastSeenAt desc; [0] is the most active.
+      const deviceId = data?.devices?.[0]?.deviceId;
+      if (!deviceId) return null;
+      peerDeviceRef.current[peerId] = deviceId;
+      return deviceId;
+    } catch (err) {
+      console.error('[Crypto] Could not resolve peer device:', peerId, err.message);
+      return null;
+    }
+  }, []);
+
+  /**
    * Fetch (and cache in memory) a peer device's full key bundle.
    * Consumes one one-time pre-key per fetch (atomic on the server).
    */
   const getPeerBundle = useCallback(async (peerId, peerDeviceId) => {
-    if (peerDeviceId && peerPublicKeysRef.current[peerDeviceId]) {
-      return peerPublicKeysRef.current[peerDeviceId];
-    }
-
-    const bundle = await api.fetchPeerDeviceBundle(peerId, peerDeviceId);
-    if (!bundle || !bundle.identityKey) {
-      console.error('[Crypto] Could not fetch peer device bundle:', peerId, peerDeviceId);
+    const deviceId = await resolvePeerDeviceId(peerId, peerDeviceId);
+    if (!deviceId) {
+      console.error('[Crypto] No active device found for peer:', peerId);
       return null;
     }
-    if (peerDeviceId) {
-      peerPublicKeysRef.current[peerDeviceId] = bundle;
+    if (peerPublicKeysRef.current[deviceId]) {
+      return peerPublicKeysRef.current[deviceId];
     }
+
+    const bundle = await api.fetchPeerDeviceBundle(peerId, deviceId);
+    if (!bundle || !bundle.identityKey) {
+      console.error('[Crypto] Could not fetch peer device bundle:', peerId, deviceId);
+      return null;
+    }
+    peerPublicKeysRef.current[deviceId] = bundle;
     return bundle;
-  }, []);
+  }, [resolvePeerDeviceId]);
 
   /**
    * getSharedSecret — legacy identity ECDH (kdfVersion 0), kept for old messages.
@@ -366,11 +395,15 @@ export function CryptoProvider({ children }) {
       const keys = resolveMyKeys();
       if (!keys) throw new Error('No encryption keys in memory.');
 
-      const peerBundle = await getPeerBundle(peerId, peerDeviceId);
+      // The receiver binds its own deviceId into the X3DH AAD, so the sender
+      // must address that exact device (not null / not just the userId).
+      const recipientDeviceId = await resolvePeerDeviceId(peerId, peerDeviceId);
+      if (!recipientDeviceId) throw new Error('No active device found for peer.');
+
+      const peerBundle = await getPeerBundle(peerId, recipientDeviceId);
       if (!peerBundle) throw new Error('Could not establish secure session with peer.');
 
       const senderDeviceId = deviceId || 'legacy';
-      const recipientDeviceId = peerDeviceId || null;
 
       // X3DH (kdfVersion 1) when we have a signed pre-key + our own signed pre-key.
       if (keys.signedPreKey && keys.signedPreKey.secretKey) {
@@ -390,7 +423,7 @@ export function CryptoProvider({ children }) {
       const { ciphertext, iv } = encryptMessage(plaintext, secret);
       return { ciphertext, iv, session: { kdfVersion: 0 } };
     },
-    [resolveMyKeys, getPeerBundle, deviceId]
+    [resolveMyKeys, getPeerBundle, resolvePeerDeviceId, deviceId]
   );
 
   /**

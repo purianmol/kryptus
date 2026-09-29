@@ -275,6 +275,10 @@ class ApiService {
    */
   async fetchPeerDevices(userId) {
     const res = await this.request(`/v1/keys/${userId}/devices`);
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || 'Failed to fetch peer devices');
+    }
     return res.json(); // { devices: [{ deviceId, identityKey, signingKey }] }
   }
 
