@@ -222,7 +222,11 @@ class ApiService {
       body: JSON.stringify(bundle),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || 'Failed to register device');
+    if (!res.ok) {
+      const error = new Error(data.error || 'Failed to register device');
+      error.status = res.status; // 409 means this deviceId is already registered
+      throw error;
+    }
     return data; // { deviceId, deviceToken, availableOneTimeKeys }
   }
 

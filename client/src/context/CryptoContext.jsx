@@ -89,7 +89,8 @@ export function CryptoProvider({ children }) {
     api
       .fetchOwnDevicesV1()
       .then((data) => {
-        if (!data) return;
+        // A non-2xx device check (e.g. 401) must not be read as "no devices".
+        if (!data) throw new Error('Device check returned no data.');
         // On signup, initializeKeys() registers this device concurrently.
         // Don't let this (possibly cached) device check clobber its result.
         if (busyRef.current) return;
@@ -111,9 +112,15 @@ export function CryptoProvider({ children }) {
         }
       })
       .catch((err) => {
+        // A failed check says nothing about whether this browser is already
+        // registered. Never fall back to new-device registration here: that
+        // would POST a duplicate bundle and hit a 409. Offer unlock instead.
         console.error('[Crypto] Device reconciliation failed:', err);
-        // Don't hard-block; allow re-join (the device may be freshly registered).
-        setRestoreState('new_device_join');
+        // A concurrent signup may already have registered and unlocked this
+        // device; don't drag it back into the unlock flow.
+        if (busyRef.current || loadKeysFromMemory(userId, myDeviceId)) return;
+        setRestoreState('restore_backup');
+        setRestoreError('Could not verify this device with the server. Enter your recovery passphrase to unlock its keys.');
       });
   }, [user]);
 
@@ -129,13 +136,12 @@ export function CryptoProvider({ children }) {
       // setUser(), before this provider re-renders, so `user` here is still
       // null. Callers that already have the user pass it explicitly.
       if (!account || busyRef.current) return;
+      const userId = account._id;
+      const myDeviceId = ensureDeviceId(userId);
       busyRef.current = true;
       setRestoreState('restoring');
       setRestoreError(null);
       try {
-        const userId = account._id;
-        const myDeviceId = ensureDeviceId(userId);
-
         const { publicBundle, privateKeys: newKeys } = generateDeviceKeyBundle();
 
         // Encrypt the private bundle into a server-side backup.
@@ -163,6 +169,36 @@ export function CryptoProvider({ children }) {
         // that a backup is established.
         if (legacyKeysExist(userId)) clearLegacyKeys(userId);
       } catch (err) {
+        // The device check can fail (network/401/stale response) and send us
+        // down the "new device" path even though this browser is already
+        // registered. The passphrase just entered unlocks that backup, so
+        // recover instead of re-registering.
+        if (err.status === 409) {
+          try {
+            const data = await api.fetchKeyBackupV1();
+            if (!data?.encryptedPrivateKeyBackup?.ciphertext) {
+              throw new Error('This device is already registered, but no key backup was found on the server.');
+            }
+            const recovered = await decryptPrivateKeys(data.encryptedPrivateKeyBackup, passphrase, {
+              userId,
+              deviceId: myDeviceId,
+            });
+            storeKeysInMemory(userId, myDeviceId, recovered);
+            setPrivateKeys(recovered);
+            setRestoreState('done');
+            setRestoreError(null);
+            return;
+          } catch (recoverErr) {
+            console.error('[Crypto] Could not unlock existing device backup:', recoverErr);
+            setRestoreError(
+              recoverErr.name === 'OperationError' || recoverErr instanceof DOMException
+                ? 'Incorrect passphrase. Please try again.'
+                : recoverErr.message || 'Failed to unlock this device.'
+            );
+            setRestoreState('restore_backup');
+            return;
+          }
+        }
         console.error('[Crypto] Device registration failed:', err);
         setRestoreError(err.message || 'Failed to register this device. Please try again.');
         setRestoreState('new_device_join');
