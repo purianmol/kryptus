@@ -139,7 +139,7 @@ The client also generates a **Signed Pre-Key** and **One-Time Pre-Keys** (a batc
 }
 ```
 
-> **Critical invariant:** Private keys **never** leave the client. The server only stores public keys. Private keys are optionally backed up in the user's password-derived encrypted backup on the server.
+> **Critical invariant:** Private keys **never** leave the client. The server only stores public keys. Private keys are backed up only as ciphertext encrypted with a **separate recovery passphrase** that is never sent to the server. The account password is used only for authentication.
 
 ### 2. Key Exchange (Diffie-Hellman)
 
@@ -272,8 +272,19 @@ If a man-in-the-middle replaces a public key, the safety numbers will **not matc
 
 Because Kryptus uses symmetric ECDH, the shared secret between sender and recipient is identical on both sides. This enables history sync:
 - The server retains the encrypted ciphertext for **365 days** (TTL-indexed).
-- On a new device, the user enters their password to decrypt the encrypted private key backup stored on the server.
+- On a new device, the user enters their **separate recovery passphrase** to decrypt the encrypted private key backup stored on the server.
+- Legacy accounts first unlock with the original password that encrypted their old backup, then migrate to a separate passphrase without changing their identity keys.
 - All past messages decrypt using the restored private key — no plaintext is ever sent to the server.
+
+### 7.1 Account password vs recovery passphrase
+
+- **Account password** — authenticates the user. It never encrypts a key backup and is never used to derive the backup key.
+- **Recovery passphrase** — chosen separately immediately after account creation (minimum 12 characters, must differ from the account password). It derives the AES-GCM key locally via Argon2id and encrypts the device's private-key vault before upload. It is never sent to the server or stored in MongoDB.
+- **Browser refresh** — private keys are memory-only, so the app asks for the recovery passphrase again and restores the original keys from the encrypted backup. A successful login does not unlock keys.
+- **New device** — there is no device vault yet. The user must explicitly set up a new device or restore an existing backup; keys are never silently cloned from another device.
+- **Forgotten recovery passphrase** — the server cannot recover it and there is no password reset for it. Without the passphrase that encrypted a backup, those identity keys are permanently lost. A password reset only affects authentication; it does not re-encrypt or restore the vault.
+- **Legacy migration** — v1 backups were encrypted with the old account password. After unlocking with that original password, the user chooses a new separate passphrase; the same keys are re-encrypted into the versioned v2 format, verified locally, uploaded, re-fetched, and verified again. The old backup is preserved until this succeeds, and the flow is safe to resume if interrupted.
+- **Why the server cannot recover keys** — it only ever receives `ciphertext`, `iv`, `salt`, AAD and format metadata. It never receives the passphrase or the derived key, so there is no secret on the server to recover from.
 
 ---
 
@@ -417,9 +428,10 @@ kryptus/
     used:      Boolean,      // atomically consumed on fetch
   }],
   encryptedPrivateKeyBackup: {
-    ciphertext: String,      // password-encrypted private key backup
+    ciphertext: String,      // recovery-passphrase-encrypted private key backup
     iv:         String,
     salt:       String,
+    aad:        String,      // base64 binding: userId|deviceId|format version
   },
   updatedAt:    Date,
 }
@@ -534,7 +546,7 @@ kryptus/
 | **CORS** | Strict origin enforcement via `CLIENT_URL` allow-list |
 | **Tamper detection** | Poly1305 MAC on every message — any modification causes `secretbox.open()` to return `null` |
 | **Safety numbers** | Deterministic SHA-512 fingerprint for MITM detection |
-| **Key backup encryption** | Private key backup is AES-GCM encrypted with a key derived from the user's password before upload |
+| **Key backup encryption** | Private key backup is AES-256-GCM encrypted with a key derived from a **separate recovery passphrase** via Argon2id before upload; the backup is bound to userId, deviceId and format version through AAD |
 
 ---
 

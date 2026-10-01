@@ -4,6 +4,7 @@ import { CryptoProvider } from './context/CryptoContext';
 import { SocketProvider } from './context/SocketContext';
 import Login from './pages/Login';
 import Register from './pages/Register';
+import RecoverySetup from './pages/RecoverySetup';
 import Chat from './pages/Chat';
 
 function ProtectedRoute({ children }) {
@@ -59,6 +60,14 @@ function AppRoutes() {
           <PublicRoute>
             <Register />
           </PublicRoute>
+        }
+      />
+      <Route
+        path="/setup-passphrase"
+        element={
+          <ProtectedRoute>
+            <RecoverySetup />
+          </ProtectedRoute>
         }
       />
       <Route

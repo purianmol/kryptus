@@ -23,9 +23,10 @@ const PublicKeyBundleSchema = new Schema({
     publicKey: { type: String, required: true },
     used: { type: Boolean, default: false },
   }],
-  // Client-side AES-GCM encrypted private key backup.
+  // Legacy client-side AES-GCM encrypted private key backup.
   // The server stores ciphertext only — plaintext private keys are NEVER sent.
-  // The encryption key is derived from the user's password via PBKDF2 on the client.
+  // The key is derived on the client by Argon2id from a recovery passphrase
+  // (legacy v1 backups used the original account password).
   encryptedPrivateKeyBackup: {
     ciphertext: { type: String, default: null }, // base64 AES-GCM ciphertext
     iv: { type: String, default: null },         // base64 AES-GCM nonce (12 bytes)

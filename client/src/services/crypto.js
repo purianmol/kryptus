@@ -20,6 +20,56 @@ import { argon2id } from '@noble/hashes/argon2.js';
 
 const PREKEY_COUNT = 10;
 
+// ── Versioned private-key backup format ──
+// v1: backups created when the account password doubled as the recovery key.
+// v2: separate recovery passphrase, with explicit KDF/cipher metadata.
+export const BACKUP_VERSION = 2;
+export const LEGACY_BACKUP_VERSION = 1;
+const AAD_PREFIX_V1 = 'kryptus-backup-v1|';
+const AAD_PREFIX_V2 = 'kryptus-backup-v2|';
+// Algorithms and parameters are unchanged from v1. Never modify these.
+const KDF_PARAMS = Object.freeze({ t: 3, m: 64 * 1024, p: 2 });
+
+export function backupVersion(backup) {
+  return backup && backup.version === BACKUP_VERSION ? BACKUP_VERSION : LEGACY_BACKUP_VERSION;
+}
+
+export function isLegacyBackup(backup) {
+  return backupVersion(backup) === LEGACY_BACKUP_VERSION;
+}
+
+function aadForVersion(version, userId, deviceId) {
+  const prefix = version === BACKUP_VERSION ? AAD_PREFIX_V2 : AAD_PREFIX_V1;
+  return new TextEncoder().encode(`${prefix}${userId || ''}|${deviceId || ''}`);
+}
+
+/** Verify decrypted keys belong to the registered device identity. */
+export function identityKeyMatches(restoredKeys, registeredIdentityKeyBase64) {
+  return !!restoredKeys?.identityKey?.publicKey &&
+    restoredKeys.identityKey.publicKey === registeredIdentityKeyBase64;
+}
+
+/**
+ * Browser-safe Base64 helpers. Uses atob/btoa (available in browsers and
+ * modern Node) and never touches Node's Buffer API.
+ */
+export function toBase64(bytes) {
+  return globalThis.btoa(String.fromCharCode(...new Uint8Array(bytes)));
+}
+
+export function fromBase64(base64) {
+  return Uint8Array.from(globalThis.atob(base64), (c) => c.charCodeAt(0));
+}
+
+/** Constant-shape byte comparison (the compared AAD is not secret). */
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 // ── Key Generation ──
 
 /**
@@ -407,11 +457,7 @@ export function computeFingerprint(identityKey1Base64, identityKey2Base64) {
  */
 async function deriveRecoveryKey(passphrase, salt) {
   // Argon2id (RFC 9106): t=3, m=64MiB, p=2. m is in KiB per noble-hashes.
-  const raw = argon2id(passphrase, salt, {
-    t: 3,
-    m: 64 * 1024, // 64 MiB
-    p: 2,
-  });
+  const raw = argon2id(passphrase, salt, KDF_PARAMS);
 
   const keyMaterial = await globalThis.crypto.subtle.importKey(
     'raw',
@@ -433,14 +479,19 @@ async function deriveRecoveryKey(passphrase, salt) {
  * @param {{ userId: string, deviceId: string }} ctx - for AAD binding
  * @returns {Promise<{ciphertext, iv, salt, aad, version}>}
  */
-export async function encryptPrivateKeys(privateKeys, passphrase, { userId, deviceId } = {}) {
+export async function encryptPrivateKeys(
+  privateKeys,
+  passphrase,
+  { userId, deviceId } = {},
+  version = BACKUP_VERSION
+) {
   const salt = globalThis.crypto.getRandomValues(new Uint8Array(16));
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));
   const key = await deriveRecoveryKey(passphrase, salt);
 
-  // AAD binds the ciphertext to (account, device, version) so a backup cannot
-  // be swapped between accounts/devices.
-  const aad = new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
+  // AAD binds the ciphertext to (account, device, format version) so a backup
+  // cannot be swapped between accounts, devices or vault formats.
+  const aad = aadForVersion(version, userId, deviceId);
   const enc = new TextEncoder();
   const ciphertextBuffer = await globalThis.crypto.subtle.encrypt(
     { name: 'AES-GCM', iv, additionalData: aad },
@@ -448,38 +499,41 @@ export async function encryptPrivateKeys(privateKeys, passphrase, { userId, devi
     enc.encode(JSON.stringify(privateKeys))
   );
 
-  const toB64 = (buf) => globalThis.btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const metadata = version === BACKUP_VERSION
+    ? { kdf: 'argon2id', kdfParams: { ...KDF_PARAMS }, cipher: 'AES-256-GCM' }
+    : {};
   return {
-    ciphertext: toB64(ciphertextBuffer),
-    iv: toB64(iv),
-    salt: toB64(salt),
-    aad: globalThis.btoa(String.fromCharCode(...aad)),
-    version: 1,
+    ciphertext: toBase64(ciphertextBuffer),
+    iv: toBase64(iv),
+    salt: toBase64(salt),
+    aad: toBase64(aad),
+    version,
+    ...metadata,
   };
 }
 
 /**
  * Decrypt an encrypted key backup using the recovery passphrase.
- * Throws a DOMException ('OperationError') on a wrong passphrase/corruption.
+ * v1 (legacy) and v2 backups are both supported. Throws a DOMException
+ * ('OperationError') on a wrong passphrase, corruption or AAD mismatch.
  */
 export async function decryptPrivateKeys(encryptedBackup, passphrase, { userId, deviceId } = {}) {
   const { ciphertext, iv: ivB64, salt: saltB64, aad: aadB64 } = encryptedBackup;
+  const version = backupVersion(encryptedBackup);
 
-  const toBytes = (b64) => Uint8Array.from(globalThis.atob(b64), (c) => c.charCodeAt(0));
-  const salt = toBytes(saltB64);
-  const iv = toBytes(ivB64);
-  const cipherBuf = toBytes(ciphertext);
+  const salt = fromBase64(saltB64);
+  const iv = fromBase64(ivB64);
+  const cipherBuf = fromBase64(ciphertext);
 
   const key = await deriveRecoveryKey(passphrase, salt);
 
-  const aadBytes = aadB64 ? toBytes(aadB64) : new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
+  const aadBytes = aadB64 ? fromBase64(aadB64) : aadForVersion(version, userId, deviceId);
 
-  // If the caller provided binding context, verify the stored AAD matches it.
-  // This prevents a backup fetched under the wrong account/device from being
-  // silently decrypted.
+  // Verify AAD binding. Byte comparison replaces the old Node-only Buffer hex
+  // check so this works in the browser.
   if (aadB64 && userId) {
-    const expected = new TextEncoder().encode(`kryptus-backup-v1|${userId || ''}|${deviceId || ''}`);
-    if (Buffer.from(aadBytes).toString('hex') !== Buffer.from(expected).toString('hex')) {
+    const expected = aadForVersion(version, userId, deviceId);
+    if (!bytesEqual(aadBytes, expected)) {
       throw new DOMException('Backup AAD does not match this account/device.', 'OperationError');
     }
   }

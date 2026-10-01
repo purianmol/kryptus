@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const authenticate = require('../middleware/authenticate');
 const DeviceBundle = require('../models/DeviceBundle');
-const { isUuid } = require('../utils/keyValidation');
+const { isUuid, validateEncryptedBackup } = require('../utils/keyValidation');
 const { backupLimiter } = require('../middleware/rateLimit');
 
 // These endpoints are user- and state-specific (one even consumes a one-time
@@ -35,6 +35,60 @@ router.get('/backup', authenticate, backupLimiter, async (req, res) => {
     res.json({ encryptedPrivateKeyBackup: backup });
   } catch (error) {
     console.error('V1 backup fetch error:', error);
+    res.status(500).json({ error: 'Internal server error.' });
+  }
+});
+
+/**
+ * PATCH /api/v1/keys/backup
+ * Replace the encrypted backup of one of the authenticated user's devices.
+ * Used by the local v1 -> v2 migration AFTER the client has decrypted the old
+ * backup and verified the new one. The server checks the AAD binding (which
+ * contains no secret) but never receives the passphrase or derived key.
+ */
+router.patch('/backup', authenticate, async (req, res) => {
+  try {
+    const { deviceId, encryptedPrivateKeyBackup } = req.body;
+    if (!isUuid(deviceId)) {
+      return res.status(400).json({ error: 'deviceId must be a UUIDv4.' });
+    }
+    if (!encryptedPrivateKeyBackup) {
+      return res.status(400).json({ error: 'encryptedPrivateKeyBackup is required.' });
+    }
+    const backupError = validateEncryptedBackup(encryptedPrivateKeyBackup);
+    if (backupError) return res.status(400).json({ error: backupError });
+
+    const version = encryptedPrivateKeyBackup.version === 2 ? 2 : 1;
+    const prefix = version === 2 ? 'kryptus-backup-v2|' : 'kryptus-backup-v1|';
+    const aad = encryptedPrivateKeyBackup.aad
+      ? Buffer.from(encryptedPrivateKeyBackup.aad, 'base64').toString('utf8')
+      : null;
+    const expected = `${prefix}${req.user.userId}|${deviceId}`;
+    if (aad !== expected) {
+      return res.status(400).json({ error: 'Backup AAD does not match this account/device.' });
+    }
+
+    const result = await DeviceBundle.updateOne(
+      { userId: req.user.userId, deviceId, revokedAt: null },
+      {
+        $set: {
+          'encryptedPrivateKeyBackup.ciphertext': encryptedPrivateKeyBackup.ciphertext,
+          'encryptedPrivateKeyBackup.iv': encryptedPrivateKeyBackup.iv,
+          'encryptedPrivateKeyBackup.salt': encryptedPrivateKeyBackup.salt,
+          'encryptedPrivateKeyBackup.aad': encryptedPrivateKeyBackup.aad,
+          'encryptedPrivateKeyBackup.version': version,
+          'encryptedPrivateKeyBackup.kdf': encryptedPrivateKeyBackup.kdf || 'argon2id',
+          'encryptedPrivateKeyBackup.kdfParams': encryptedPrivateKeyBackup.kdfParams || null,
+          'encryptedPrivateKeyBackup.cipher': encryptedPrivateKeyBackup.cipher || 'AES-256-GCM',
+        },
+      }
+    );
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ error: 'Device not found or revoked.' });
+    }
+    res.json({ message: 'Encrypted backup updated.', version });
+  } catch (error) {
+    console.error('V1 backup update error:', error);
     res.status(500).json({ error: 'Internal server error.' });
   }
 });

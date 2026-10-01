@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeAll } from 'vitest';
 import {
+  fromBase64,
   generateIdentityKeyPair,
   generateSigningKeyPair,
   generateSignedPreKey,
@@ -12,6 +13,9 @@ import {
   signWithSigningKey,
   encryptPrivateKeys,
   decryptPrivateKeys,
+  BACKUP_VERSION,
+  LEGACY_BACKUP_VERSION,
+  identityKeyMatches,
   x3dhInitiator,
   x3dhResponder,
   deriveMessageKey,
@@ -93,10 +97,12 @@ describe('crypto service', () => {
   it('round-trips the encrypted private-key backup (Argon2id -> AES-GCM)', async () => {
     const { publicBundle, privateKeys } = generateDeviceKeyBundle();
 
-    const encrypted = await encryptPrivateKeys(privateKeys, 'correct horse battery staple', {
-      userId: 'user1',
-      deviceId: 'device1',
-    });
+    const encrypted = await encryptPrivateKeys(
+      privateKeys,
+      'correct horse battery staple',
+      { userId: 'user1', deviceId: 'device1' },
+      LEGACY_BACKUP_VERSION
+    );
 
     expect(encrypted.ciphertext).toBeTruthy();
     expect(encrypted.salt).toBeTruthy();
@@ -111,6 +117,28 @@ describe('crypto service', () => {
 
     expect(restored.identityKey.publicKey).toBe(privateKeys.identityKey.publicKey);
     expect(restored.identityKey.secretKey).toBe(privateKeys.identityKey.secretKey);
+  });
+
+  it('creates a versioned v2 backup with explicit KDF/cipher metadata', async () => {
+    const { privateKeys } = generateDeviceKeyBundle();
+    const encrypted = await encryptPrivateKeys(privateKeys, 'separate recovery phrase', {
+      userId: 'user2',
+      deviceId: 'device2',
+    });
+
+    expect(encrypted.version).toBe(BACKUP_VERSION);
+    expect(encrypted.kdf).toBe('argon2id');
+    expect(encrypted.kdfParams).toMatchObject({ t: 3, m: 64 * 1024, p: 2 });
+    expect(encrypted.cipher).toBe('AES-256-GCM');
+    expect(fromBase64(encrypted.aad)).toEqual(
+      new TextEncoder().encode('kryptus-backup-v2|user2|device2')
+    );
+
+    const restored = await decryptPrivateKeys(encrypted, 'separate recovery phrase', {
+      userId: 'user2',
+      deviceId: 'device2',
+    });
+    expect(identityKeyMatches(restored, privateKeys.identityKey.publicKey)).toBe(true);
   });
 
   it('rejects a wrong recovery passphrase', async () => {

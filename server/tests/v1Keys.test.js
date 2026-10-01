@@ -166,4 +166,57 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
 
     expect(res.statusCode).toBe(404);
   });
+
+  it('PATCH /backup stores versioned v2 metadata and never stores a passphrase', async () => {
+    const u = await registerUser('backupuser', UUID());
+    const dev = await registerDevice(u);
+    const aad = Buffer.from(`kryptus-backup-v2|${u.user._id}|${dev.deviceId}`).toString('base64');
+    const backup = {
+      ciphertext: KEY_32,
+      iv: Buffer.alloc(12, 3).toString('base64'),
+      salt: Buffer.alloc(16, 4).toString('base64'),
+      aad,
+      version: 2,
+      kdf: 'argon2id',
+      kdfParams: { t: 3, m: 64 * 1024, p: 2 },
+      cipher: 'AES-256-GCM',
+    };
+
+    const res = await request(app)
+      .patch('/api/v1/keys/backup')
+      .set('Authorization', `Bearer ${u.accessToken}`)
+      .send({ deviceId: dev.deviceId, encryptedPrivateKeyBackup: backup, passphrase: 'secret-passphrase' });
+
+    expect(res.statusCode).toBe(200);
+    const stored = await DeviceBundle.findOne({ userId: u.user._id, deviceId: dev.deviceId }).lean();
+    expect(stored.encryptedPrivateKeyBackup.version).toBe(2);
+    expect(stored.encryptedPrivateKeyBackup.aad).toBe(aad);
+    expect(stored.encryptedPrivateKeyBackup.kdf).toBe('argon2id');
+    expect(JSON.stringify(stored)).not.toContain('secret-passphrase');
+  });
+
+  it('PATCH /backup rejects a mismatched AAD without changing the stored backup', async () => {
+    const u = await registerUser('backupuser2', UUID());
+    const dev = await registerDevice(u);
+    const before = await DeviceBundle.findOne({ userId: u.user._id, deviceId: dev.deviceId }).lean();
+    const wrongAad = Buffer.from(`kryptus-backup-v2|${u.user._id}|${UUID()}`).toString('base64');
+
+    const res = await request(app)
+      .patch('/api/v1/keys/backup')
+      .set('Authorization', `Bearer ${u.accessToken}`)
+      .send({
+        deviceId: dev.deviceId,
+        encryptedPrivateKeyBackup: {
+          ciphertext: KEY_32,
+          iv: Buffer.alloc(12, 3).toString('base64'),
+          salt: Buffer.alloc(16, 4).toString('base64'),
+          aad: wrongAad,
+          version: 2,
+        },
+      });
+
+    expect(res.statusCode).toBe(400);
+    const after = await DeviceBundle.findOne({ userId: u.user._id, deviceId: dev.deviceId }).lean();
+    expect(after.encryptedPrivateKeyBackup.ciphertext).toBe(before.encryptedPrivateKeyBackup.ciphertext);
+  });
 });

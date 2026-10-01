@@ -9,6 +9,10 @@ import {
   computeFingerprint,
   encryptPrivateKeys,
   decryptPrivateKeys,
+  BACKUP_VERSION,
+  backupVersion,
+  isLegacyBackup,
+  identityKeyMatches,
   x3dhInitiator,
   x3dhResponder,
   deriveMessageKey,
@@ -37,6 +41,9 @@ const CryptoContext = createContext(null);
  *                            into MEMORY as read-only legacy keys
  *   'device_revoked'      — my device was revoked remotely
  *   'restoring'           — a crypto/network operation is in flight
+ *   'migrate_passphrase'  — legacy (v1) backup unlocked; choose a new separate
+ *                            recovery passphrase to re-encrypt (v2)
+ *   'migrating'           — local re-encryption / verified upload in flight
  *   'done'                — device active, keys in memory
  *
  * Invariants (mandated): plaintext private keys are NEVER persisted in browser
@@ -56,6 +63,8 @@ export function CryptoProvider({ children }) {
   const peerPublicKeysRef = useRef({});
   // Resolved deviceId for each peer (UI only knows the peer's userId).
   const peerDeviceRef = useRef({});
+  // Keys decrypted from a legacy backup but not yet migrated. Memory only.
+  const pendingMigrationRef = useRef(null);
   // Guard against double key generation/registration.
   const busyRef = useRef(false);
 
@@ -125,6 +134,18 @@ export function CryptoProvider({ children }) {
   }, [user]);
 
   /**
+   * Verify that decrypted keys actually belong to this registered device.
+   * Prevents a wrong-account/wrong-device backup from being activated.
+   */
+  const verifyOwnIdentity = useCallback(async (userId, deviceId, keys) => {
+    const data = await api.fetchOwnDevicesV1();
+    const own = data?.devices?.find((d) => d.deviceId === deviceId);
+    if (!own || !identityKeyMatches(keys, own.identityKey)) {
+      throw new Error('Restored keys do not match this device\'s registered identity. The backup was not changed.');
+    }
+  }, []);
+
+  /**
    * registerDeviceWithPassphrase — new-device join.
    * Generates this device's key bundle, encrypts a backup with the recovery
    * passphrase, registers the device, and keeps the keys in MEMORY.
@@ -176,16 +197,25 @@ export function CryptoProvider({ children }) {
         if (err.status === 409) {
           try {
             const data = await api.fetchKeyBackupV1();
-            if (!data?.encryptedPrivateKeyBackup?.ciphertext) {
+            const backup = data?.encryptedPrivateKeyBackup;
+            if (!backup?.ciphertext) {
               throw new Error('This device is already registered, but no key backup was found on the server.');
             }
-            const recovered = await decryptPrivateKeys(data.encryptedPrivateKeyBackup, passphrase, {
+            const recovered = await decryptPrivateKeys(backup, passphrase, {
               userId,
               deviceId: myDeviceId,
             });
+            await verifyOwnIdentity(userId, myDeviceId, recovered);
             storeKeysInMemory(userId, myDeviceId, recovered);
             setPrivateKeys(recovered);
-            setRestoreState('done');
+            setDeviceId(myDeviceId);
+            if (isLegacyBackup(backup)) {
+              pendingMigrationRef.current = { keys: recovered, userId, deviceId: myDeviceId };
+              setRestoreState('migrate_passphrase');
+            } else {
+              pendingMigrationRef.current = null;
+              setRestoreState('done');
+            }
             setRestoreError(null);
             return;
           } catch (recoverErr) {
@@ -224,20 +254,32 @@ export function CryptoProvider({ children }) {
         const userId = user._id;
         const myDeviceId = ensureDeviceId(userId);
 
-        // Try the device's own backup first; fall back to any account backup.
         const data = await api.fetchKeyBackupV1();
-        if (!data || !data.encryptedPrivateKeyBackup || !data.encryptedPrivateKeyBackup.ciphertext) {
+        const backup = data?.encryptedPrivateKeyBackup;
+        if (!backup?.ciphertext) {
           throw new Error('No encrypted key backup found on the server.');
         }
 
-        const restoredKeys = await decryptPrivateKeys(data.encryptedPrivateKeyBackup, passphrase, {
+        const restoredKeys = await decryptPrivateKeys(backup, passphrase, {
           userId,
           deviceId: myDeviceId,
         });
+        // A successful login never implies key recovery: verify the restored
+        // identity against the public key registered for THIS device.
+        await verifyOwnIdentity(userId, myDeviceId, restoredKeys);
 
         storeKeysInMemory(userId, myDeviceId, restoredKeys);
         setPrivateKeys(restoredKeys);
         setDeviceId(myDeviceId);
+        if (isLegacyBackup(backup)) {
+          // Legacy backups were encrypted with the old account password. Do
+          // not overwrite them until a new separate passphrase is chosen.
+          pendingMigrationRef.current = { keys: restoredKeys, userId, deviceId: myDeviceId };
+          setRestoreState('migrate_passphrase');
+          setRestoreError(null);
+          return;
+        }
+        pendingMigrationRef.current = null;
         setRestoreState('done');
 
         if (legacyKeysExist(userId)) clearLegacyKeys(userId);
@@ -249,6 +291,67 @@ export function CryptoProvider({ children }) {
           setRestoreError(err.message || 'Failed to restore keys. Please try again.');
         }
         setRestoreState('restore_backup');
+      } finally {
+        busyRef.current = false;
+      }
+    },
+    [user]
+  );
+
+  /**
+   * migrateBackup — re-encrypt the SAME restored identity keys from a legacy
+   * (v1) backup into the versioned v2 format, then upload and verify.
+   * Never generates replacement keys and never writes on a failed check.
+   */
+  const migrateBackup = useCallback(
+    async (newPassphrase) => {
+      const pending = pendingMigrationRef.current;
+      if (!pending || !user || busyRef.current) return;
+      busyRef.current = true;
+      setRestoreState('migrating');
+      setRestoreError(null);
+      try {
+        const { keys, userId, deviceId } = pending;
+
+        // 1. Encrypt locally with explicit versioned metadata.
+        const encrypted = await encryptPrivateKeys(keys, newPassphrase, { userId, deviceId }, BACKUP_VERSION);
+        if (
+          backupVersion(encrypted) !== BACKUP_VERSION ||
+          !encrypted.aad ||
+          encrypted.kdf !== 'argon2id' ||
+          encrypted.cipher !== 'AES-256-GCM'
+        ) {
+          throw new Error('New backup metadata is invalid. The original backup was not changed.');
+        }
+
+        // 2. Verify the new blob decrypts to the identical identity key BEFORE
+        //    any write to the server.
+        const localCheck = await decryptPrivateKeys(encrypted, newPassphrase, { userId, deviceId });
+        if (!identityKeyMatches(localCheck, keys.identityKey.publicKey)) {
+          throw new Error('New backup failed local verification. The original backup was not changed.');
+        }
+
+        // 3. Upload ciphertext only. The server verifies AAD binding but never
+        //    receives the passphrase or derived key.
+        await api.updateOwnBackupV1(deviceId, encrypted);
+
+        // 4. Re-fetch and verify the stored backup before declaring success.
+        const stored = await api.fetchKeyBackupV1();
+        const storedBackup = stored?.encryptedPrivateKeyBackup;
+        if (!storedBackup || backupVersion(storedBackup) !== BACKUP_VERSION) {
+          throw new Error('New backup was not stored correctly. Please retry.');
+        }
+        const storedCheck = await decryptPrivateKeys(storedBackup, newPassphrase, { userId, deviceId });
+        if (!identityKeyMatches(storedCheck, keys.identityKey.publicKey)) {
+          throw new Error('Stored backup failed verification. Please retry.');
+        }
+
+        pendingMigrationRef.current = null;
+        setRestoreState('done');
+      } catch (err) {
+        console.error('[Crypto] Migration failed:', err);
+        setRestoreError(err.message || 'Migration failed. Your original backup was not changed.');
+        setRestoreState('migrate_passphrase');
       } finally {
         busyRef.current = false;
       }
@@ -558,6 +661,7 @@ export function CryptoProvider({ children }) {
         initializeKeys,
         registerDeviceWithPassphrase,
         restoreKeysWithPassphrase,
+        migrateBackup,
         generateNewKeysWithPassword,
         restoreKeysWithPassword,
         uploadBackupWithPassword,

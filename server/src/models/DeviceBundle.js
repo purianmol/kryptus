@@ -48,8 +48,11 @@ const DeviceBundleSchema = new Schema({
     ciphertext: { type: String, default: null }, // base64 AES-GCM
     iv: { type: String, default: null },         // base64 nonce (12 bytes)
     salt: { type: String, default: null },        // base64 Argon2id salt (16 bytes)
-    aad: { type: String, default: null },         // account/device binding label
-    version: { type: Number, default: 1 },        // backup format version
+    aad: { type: String, default: null },         // account/device/format binding label
+    version: { type: Number, default: 1 },        // backup format version (1 legacy, 2 current)
+    kdf: { type: String, default: null },         // e.g. 'argon2id'
+    kdfParams: { type: Object, default: null },   // explicit KDF metadata
+    cipher: { type: String, default: null },      // e.g. 'AES-256-GCM'
   },
   legacy: {
     type: Boolean,

@@ -303,6 +303,20 @@ class ApiService {
     return res.json();
   }
 
+  /**
+   * Replace this device's encrypted backup (used by local v1 -> v2 migration).
+   * Only ciphertext and metadata are sent — never a passphrase or derived key.
+   */
+  async updateOwnBackupV1(deviceId, encryptedPrivateKeyBackup) {
+    const res = await this.request('/v1/keys/backup', {
+      method: 'PATCH',
+      body: JSON.stringify({ deviceId, encryptedPrivateKeyBackup }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to update encrypted backup');
+    return data;
+  }
+
   // ── Message endpoints ──
 
   async getPendingMessages() {

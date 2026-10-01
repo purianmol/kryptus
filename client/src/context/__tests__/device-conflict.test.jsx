@@ -84,6 +84,9 @@ describe('device already registered', () => {
 
   it('unlocks the existing backup instead of re-registering', async () => {
     const keys = generateDeviceKeyBundle().privateKeys;
+    apiMock.fetchOwnDevicesV1.mockResolvedValue({
+      devices: [{ deviceId: DEVICE, identityKey: keys.identityKey.publicKey, hasBackup: true, revoked: false }],
+    });
     apiMock.fetchKeyBackupV1.mockResolvedValue({
       encryptedPrivateKeyBackup: await encryptPrivateKeys(keys, PASSPHRASE, {
         userId: USER._id,

@@ -11,6 +11,10 @@ export function AuthProvider({ children }) {
   // We use a ref (injected by CryptoProvider via setInitializeKeys) to break
   // the circular dependency: AuthContext can't import CryptoContext directly.
   const initializeKeysRef = useRef(null);
+  // Account password is kept in memory only, solely to enforce that the
+  // recovery passphrase differs. It is never used for encryption and never
+  // persisted or sent anywhere after registration.
+  const accountPasswordRef = useRef(null);
 
   /** Called by CryptoProvider on mount to wire up the key init callback. */
   const setInitializeKeys = useCallback((fn) => {
@@ -38,24 +42,41 @@ export function AuthProvider({ children }) {
     if (ok) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
-      // Generate keys immediately after registration, using the password for backup encryption
-      if (initializeKeysRef.current) {
-        await initializeKeysRef.current(data.user, password);
-      }
+      // Account creation only. Key setup happens on /setup-passphrase with a
+      // separate recovery passphrase — never with this password.
+      accountPasswordRef.current = password;
     }
     return { ok, data };
   }, []);
+
+  /** In-memory check only; the account password is never exposed to the UI. */
+  const isSameAsAccountPassword = useCallback(
+    (candidate) => !!accountPasswordRef.current && accountPasswordRef.current === candidate,
+    []
+  );
+
+  /** Complete device setup using the separately chosen recovery passphrase. */
+  const completeRecoverySetup = useCallback(
+    async (recoveryPassphrase) => {
+      if (!user || !initializeKeysRef.current) {
+        throw new Error('Account session is not ready. Please sign in again.');
+      }
+      const result = await initializeKeysRef.current(user, recoveryPassphrase);
+      accountPasswordRef.current = null;
+      return result;
+    },
+    [user]
+  );
 
   const login = useCallback(async (username, password) => {
     const { ok, data } = await api.login(username, password);
     if (ok) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
-      // NOTE: Key restore on new device is handled by CryptoContext automatically.
-      // The password is stored in memory here and passed through restoreKeysWithPassword
-      // only when the user explicitly submits the KeyRestoreModal.
+      // Authentication only. Key recovery requires a separately chosen
+      // recovery passphrase entered in the unlock screen.
     }
-    return { ok: ok, data, password }; // return password so Login page can forward it
+    return { ok, data };
   }, []);
 
   const logout = useCallback(async () => {
@@ -65,7 +86,16 @@ export function AuthProvider({ children }) {
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, loading, register, login, logout, setInitializeKeys }}>
+    <AuthContext.Provider value={{
+      user,
+      loading,
+      register,
+      login,
+      logout,
+      setInitializeKeys,
+      isSameAsAccountPassword,
+      completeRecoverySetup,
+    }}>
       {children}
     </AuthContext.Provider>
   );

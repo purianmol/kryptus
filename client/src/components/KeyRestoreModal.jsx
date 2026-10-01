@@ -25,10 +25,12 @@ export default function KeyRestoreModal({
   onRegister,
   onRestore,
   onReRegister,
+  onMigrate,
   isLoading,
   error,
 }) {
   const [passphrase, setPassphrase] = useState('');
+  const [confirm, setConfirm] = useState('');
 
   // ── device_revoked: this device can no longer decrypt. ──
   if (mode === 'device_revoked') {
@@ -61,6 +63,71 @@ export default function KeyRestoreModal({
     );
   }
 
+  // ── migrate_passphrase: legacy backup unlocked, choose a NEW passphrase. ──
+  if (mode === 'migrate_passphrase') {
+    const tooShort = passphrase.length > 0 && passphrase.length < 12;
+    const mismatch = confirm.length > 0 && passphrase !== confirm;
+    return (
+      <div className="modal-overlay">
+        <div className="modal-content" style={{ maxWidth: 440 }}>
+          <div style={{ fontSize: '2.5rem', marginBottom: '0.5rem' }}>🔐</div>
+          <h3 style={{ marginBottom: '0.5rem' }}>Create a separate recovery passphrase</h3>
+          <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem', marginBottom: '1.25rem' }}>
+            Your existing backup was encrypted with the old account password. Your keys were
+            decrypted locally and are unchanged. Choose a <strong>new passphrase, different from
+            your account password</strong>, to re-encrypt this same vault. The old backup is kept
+            until the new one is stored and verified.
+          </p>
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (passphrase.length >= 12 && passphrase === confirm) onMigrate(passphrase);
+            }}
+            style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
+          >
+            <div className="input-group" style={{ marginBottom: 0 }}>
+              <label className="input-label" htmlFor="migrate-passphrase">New recovery passphrase</label>
+              <input
+                id="migrate-passphrase"
+                type="password"
+                className="input-field"
+                placeholder="At least 12 characters"
+                value={passphrase}
+                onChange={(e) => setPassphrase(e.target.value)}
+                autoFocus
+                disabled={isLoading}
+              />
+            </div>
+            <div className="input-group" style={{ marginBottom: 0 }}>
+              <label className="input-label" htmlFor="migrate-confirm">Confirm new passphrase</label>
+              <input
+                id="migrate-confirm"
+                type="password"
+                className="input-field"
+                placeholder="Repeat new passphrase"
+                value={confirm}
+                onChange={(e) => setConfirm(e.target.value)}
+                disabled={isLoading}
+              />
+            </div>
+            {tooShort && <div style={{ color: 'var(--accent-orange)', fontSize: '0.85rem' }}>Use at least 12 characters.</div>}
+            {mismatch && <div style={{ color: 'var(--accent-red)', fontSize: '0.85rem' }}>Passphrases do not match.</div>}
+            {error && (
+              <div style={{ color: 'var(--accent-red)', fontSize: '0.88rem' }}>{error}</div>
+            )}
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={isLoading || passphrase.length < 12 || passphrase !== confirm}
+            >
+              {isLoading ? 'Migrating…' : 'Encrypt with new passphrase'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
   // ── restore_backup: backup exists, enter recovery passphrase to unlock. ──
   if (mode === 'restore_backup') {
     return (
@@ -70,8 +137,9 @@ export default function KeyRestoreModal({
           <h3 style={{ marginBottom: '0.25rem' }}>Unlock your encryption keys</h3>
           <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem', marginBottom: '1.25rem' }}>
             Enter your recovery passphrase to decrypt your device keys into this browser's
-            memory. Your passphrase is never sent to the server, and your keys are never
-            stored on this device.
+            memory. For older accounts, enter the original password that encrypted your backup —
+            you will then be asked to choose a separate recovery passphrase. Your passphrase is
+            never sent to the server, and your keys are never stored on this device.
           </p>
 
           <form onSubmit={(e) => { e.preventDefault(); if (passphrase.trim()) onRestore(passphrase); }}

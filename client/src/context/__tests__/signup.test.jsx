@@ -13,6 +13,9 @@ const apiMock = vi.hoisted(() => ({
   registerDevice: vi.fn(),
   fetchOwnDevicesV1: vi.fn(),
 }));
+const cryptoMock = vi.hoisted(() => ({
+  encryptPrivateKeys: vi.fn(async () => ({ ciphertext: 'ciphertext', iv: 'iv', salt: 'salt', aad: 'aad', version: 2 })),
+}));
 
 vi.mock('../../services/api', () => ({ default: apiMock }));
 
@@ -24,7 +27,7 @@ vi.mock('../../services/crypto', async (importOriginal) => {
       publicBundle: { identityKey: 'pk', signingKey: 'sk', oneTimePreKeys: [] },
       privateKeys: { identityKey: { publicKey: 'pk', secretKey: 'sk' } },
     }),
-    encryptPrivateKeys: async () => ({ ciphertext: 'ciphertext', iv: 'iv' }),
+    encryptPrivateKeys: cryptoMock.encryptPrivateKeys,
   };
 });
 
@@ -62,13 +65,15 @@ describe('signup key initialization', () => {
     apiMock.fetchOwnDevicesV1.mockResolvedValue({ devices: [] });
   });
 
-  it('registers a device during signup even though context user is still null', async () => {
+  it('uses a separate recovery passphrase and never sends plaintext keys', async () => {
     let register;
+    let completeRecoverySetup;
     let restoreState;
     function Probe() {
       const auth = useAuth();
       const crypto = useCrypto();
       register = auth.register;
+      completeRecoverySetup = auth.completeRecoverySetup;
       restoreState = crypto.restoreState;
       return <div>{crypto.restoreState}</div>;
     }
@@ -88,15 +93,24 @@ describe('signup key initialization', () => {
     });
 
     await act(async () => {
-      await register('newuser', 'password123');
+      await register('newuser', 'account-password-only');
+    });
+    // Account creation alone must not create keys or a backup.
+    expect(apiMock.registerDevice).not.toHaveBeenCalled();
+
+    await act(async () => {
+      await completeRecoverySetup('a-separate-recovery-passphrase');
     });
 
-    // Before the fix, registerDeviceWithPassphrase returned early because it
-    // read `user` from the stale context closure; no device was ever created.
     expect(apiMock.registerDevice).toHaveBeenCalledTimes(1);
-    expect(apiMock.registerDevice.mock.calls[0][0]).toMatchObject({
-      deviceId: DEVICE_ID,
-    });
+    const uploaded = apiMock.registerDevice.mock.calls[0][0];
+    expect(uploaded).toMatchObject({ deviceId: DEVICE_ID });
+    // No plaintext key material reaches the backend.
+    expect(JSON.stringify(uploaded)).not.toContain('secretKey');
+    // Backup encryption used ONLY the recovery passphrase, never the account password.
+    expect(cryptoMock.encryptPrivateKeys).toHaveBeenCalledTimes(1);
+    expect(cryptoMock.encryptPrivateKeys.mock.calls[0][1]).toBe('a-separate-recovery-passphrase');
+    expect(cryptoMock.encryptPrivateKeys.mock.calls[0][1]).not.toBe('account-password-only');
     // 'done' means Chat will never try to render the key-restore modal.
     expect(restoreState).toBe('done');
 

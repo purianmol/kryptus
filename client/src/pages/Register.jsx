@@ -30,8 +30,9 @@ export default function Register() {
     try {
       const { ok, data } = await register(username, password);
       if (ok) {
-        // Keys are initialized automatically by AuthContext.register() using the password.
-        navigate('/chat');
+        // Account created. A separate recovery passphrase is required before
+        // the device vault can be created.
+        navigate('/setup-passphrase');
       } else {
         setError(data.error || 'Registration failed.');
       }

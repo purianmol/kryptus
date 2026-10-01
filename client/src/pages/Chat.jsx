@@ -21,7 +21,7 @@ export default function Chat() {
   const {
     encrypt, decrypt, establishSession,
     restoreState, restoreError, setRestoreState,
-    restoreKeysWithPassphrase, registerDeviceWithPassphrase,
+    restoreKeysWithPassphrase, registerDeviceWithPassphrase, migrateBackup,
   } = useCrypto();
   const { connected, reconnecting, onlineUsers, sendMessage, ackMessage, onMessage, onDelivery, onTyping, emitTyping } = useSocket();
 
@@ -598,13 +598,14 @@ export default function Chat() {
       )}
 
       {/* Key Restore / Device Setup Modal */}
-      {['new_device_join', 'restore_backup', 'device_revoked'].includes(restoreState) && (
+      {['new_device_join', 'restore_backup', 'device_revoked', 'migrate_passphrase', 'migrating'].includes(restoreState) && (
         <KeyRestoreModal
-          mode={restoreState}
+          mode={restoreState === 'migrating' ? 'migrate_passphrase' : restoreState}
           onRegister={registerDeviceWithPassphrase}
           onRestore={restoreKeysWithPassphrase}
+          onMigrate={migrateBackup}
           onReRegister={() => setRestoreState('new_device_join')}
-          isLoading={restoreState === 'restoring'}
+          isLoading={restoreState === 'restoring' || restoreState === 'migrating'}
           error={restoreError}
         />
       )}

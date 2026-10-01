@@ -40,7 +40,9 @@ router.post('/', authenticate, async (req, res) => {
       if (backupError) {
         return res.status(400).json({ error: backupError });
       }
-      backup.encryptedPrivateKeyBackup.version = 1;
+      if (backup.encryptedPrivateKeyBackup.version === undefined) {
+        backup.encryptedPrivateKeyBackup.version = 1;
+      }
     }
 
     // Insert with unique (userId, deviceId) — a resend must not silently
@@ -197,11 +199,16 @@ router.patch('/:deviceId', authenticate, async (req, res) => {
       if (backupError) {
         return res.status(400).json({ error: backupError });
       }
+      const incoming = req.body.encryptedPrivateKeyBackup;
       update.$set = {
-        'encryptedPrivateKeyBackup.ciphertext': req.body.encryptedPrivateKeyBackup.ciphertext,
-        'encryptedPrivateKeyBackup.iv': req.body.encryptedPrivateKeyBackup.iv,
-        'encryptedPrivateKeyBackup.salt': req.body.encryptedPrivateKeyBackup.salt,
-        'encryptedPrivateKeyBackup.version': 1,
+        'encryptedPrivateKeyBackup.ciphertext': incoming.ciphertext,
+        'encryptedPrivateKeyBackup.iv': incoming.iv,
+        'encryptedPrivateKeyBackup.salt': incoming.salt,
+        'encryptedPrivateKeyBackup.aad': incoming.aad || null,
+        'encryptedPrivateKeyBackup.version': incoming.version || 1,
+        'encryptedPrivateKeyBackup.kdf': incoming.kdf || null,
+        'encryptedPrivateKeyBackup.kdfParams': incoming.kdfParams || null,
+        'encryptedPrivateKeyBackup.cipher': incoming.cipher || null,
       };
     }
 
