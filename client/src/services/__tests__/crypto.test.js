@@ -19,6 +19,7 @@ import {
   x3dhInitiator,
   x3dhResponder,
   deriveMessageKey,
+  encryptForTargets,
 } from '../crypto';
 import {
   ensureDeviceId,
@@ -239,6 +240,131 @@ describe('crypto service', () => {
 
     const { ciphertext, iv } = encryptMessage('x3dh message', mkeyA);
     expect(decryptMessage(ciphertext, iv, mkeyB)).toBe('x3dh message');
+  });
+
+  it('encryptForTargets: produces one independent envelope per target device, all decryptable by their device', async () => {
+    const alice = generateDeviceKeyBundle();
+    const bob = generateDeviceKeyBundle();
+    const bob2 = generateDeviceKeyBundle(); // B's second device
+    const alice2 = generateDeviceKeyBundle(); // A's second device (self-sync target)
+
+    // Build bundles for each target (identity, signing, signedPreKey, OTP).
+    const targetBundle = (dev) => ({
+      identityKey: dev.publicBundle.identityKey,
+      signingKey: dev.publicBundle.signingKey,
+      signedPreKey: dev.publicBundle.signedPreKey,
+      oneTimePreKey: { keyId: dev.privateKeys.oneTimePreKeys[0].keyId, publicKey: dev.privateKeys.oneTimePreKeys[0].publicKey },
+    });
+
+    const messageId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const conversationId = 'aliceUserId:bobUserId';
+    const envelopes = await encryptForTargets({
+      myKeys: alice.privateKeys,
+      senderDeviceId: 'a1',
+      senderUserId: 'aliceUserId',
+      recipientUserId: 'bobUserId',
+      conversationId,
+      plaintext: 'fanout message',
+      messageId,
+      targets: [
+        { deviceId: 'b1', bundle: targetBundle(bob), purpose: 'delivery' },
+        { deviceId: 'b2', bundle: targetBundle(bob2), purpose: 'delivery' },
+        { deviceId: 'a2', bundle: targetBundle(alice2), purpose: 'self_sync' },
+      ],
+    });
+
+    expect(envelopes).toHaveLength(3);
+    // Same logical messageId on every envelope (one logical message).
+    for (const e of envelopes) expect(e.messageId).toBe(messageId);
+    // Distinct ciphertexts / nonces per device.
+    expect(new Set(envelopes.map((e) => e.ciphertext)).size).toBe(3);
+
+    // Each target device can decrypt ITS OWN envelope with the metadata-bound key.
+    const recipientIdFor = (deviceId) =>
+      deviceId === 'a2' ? 'aliceUserId' : 'bobUserId';
+    for (const env of envelopes) {
+      const targetKeys =
+        env.recipientDeviceId === 'a2' ? alice2.privateKeys
+        : env.recipientDeviceId === 'b2' ? bob2.privateKeys
+        : bob.privateKeys;
+      const senderIdentity =
+        env.recipientDeviceId === 'a2' ? alice.publicBundle.identityKey
+        : alice.publicBundle.identityKey;
+
+      const sk = await x3dhResponder(targetKeys, {
+        ephemeralKey: env.ephemeralKey,
+        signedPreKeyId: env.signedPreKeyId,
+        oneTimePreKeyId: env.oneTimePreKeyId ?? null,
+        senderDeviceId: 'a1',
+        recipientDeviceId: env.recipientDeviceId,
+      }, senderIdentity);
+
+      const mk = await deriveMessageKey(sk, messageId, {
+        protocolVersion: 1,
+        conversationId,
+        senderId: 'aliceUserId',
+        senderDeviceId: 'a1',
+        recipientId: recipientIdFor(env.recipientDeviceId),
+        recipientDeviceId: env.recipientDeviceId,
+        purpose: env.purpose,
+      });
+      expect(decryptMessage(env.ciphertext, env.iv, mk)).toBe('fanout message');
+    }
+  });
+
+  it('encryptForTargets: metadata binding — wrong purpose/recipientDeviceId fails to decrypt', async () => {
+    const alice = generateDeviceKeyBundle();
+    const bob = generateDeviceKeyBundle();
+    const bob2 = generateDeviceKeyBundle();
+    const targetBundle = (dev) => ({
+      identityKey: dev.publicBundle.identityKey,
+      signingKey: dev.publicBundle.signingKey,
+      signedPreKey: dev.publicBundle.signedPreKey,
+      oneTimePreKey: { keyId: dev.privateKeys.oneTimePreKeys[0].keyId, publicKey: dev.privateKeys.oneTimePreKeys[0].publicKey },
+    });
+
+    const messageId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const conversationId = 'a:b';
+    const envelopes = await encryptForTargets({
+      myKeys: alice.privateKeys,
+      senderDeviceId: 'a1',
+      senderUserId: 'a',
+      recipientUserId: 'b',
+      conversationId,
+      plaintext: 'bind check',
+      messageId,
+      targets: [{ deviceId: 'b1', bundle: targetBundle(bob), purpose: 'delivery' }],
+    });
+
+    const env = envelopes[0];
+    const sk = await x3dhResponder(bob.privateKeys, {
+      ephemeralKey: env.ephemeralKey,
+      signedPreKeyId: env.signedPreKeyId,
+      oneTimePreKeyId: env.oneTimePreKeyId ?? null,
+      senderDeviceId: 'a1',
+      recipientDeviceId: 'b1',
+    }, alice.publicBundle.identityKey);
+
+    // Correct metadata decrypts.
+    const okKey = await deriveMessageKey(sk, messageId, {
+      protocolVersion: 1, conversationId, senderId: 'a', senderDeviceId: 'a1',
+      recipientId: 'b', recipientDeviceId: 'b1', purpose: 'delivery',
+    });
+    expect(decryptMessage(env.ciphertext, env.iv, okKey)).toBe('bind check');
+
+    // Wrong recipientDeviceId → wrong key → null.
+    const wrongKey = await deriveMessageKey(sk, messageId, {
+      protocolVersion: 1, conversationId, senderId: 'a', senderDeviceId: 'a1',
+      recipientId: 'b', recipientDeviceId: 'b2', purpose: 'delivery',
+    });
+    expect(decryptMessage(env.ciphertext, env.iv, wrongKey)).toBeNull();
+
+    // Wrong purpose → wrong key → null.
+    const wrongPurposeKey = await deriveMessageKey(sk, messageId, {
+      protocolVersion: 1, conversationId, senderId: 'a', senderDeviceId: 'a1',
+      recipientId: 'b', recipientDeviceId: 'b1', purpose: 'self_sync',
+    });
+    expect(decryptMessage(env.ciphertext, env.iv, wrongPurposeKey)).toBeNull();
   });
 });
 

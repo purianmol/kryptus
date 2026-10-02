@@ -142,7 +142,7 @@ export function SocketProvider({ children }) {
     };
   }, [user]);
 
-  // ── Send message (encrypted payload + X3DH session material) ──
+  // ── Send message (multi-envelope: one per recipient device + self-sync) ──
   const sendMessage = useCallback(
     (recipientId, messageId, payload) => {
       if (socket && connected) {

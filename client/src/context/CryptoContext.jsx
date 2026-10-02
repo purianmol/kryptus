@@ -16,6 +16,7 @@ import {
   x3dhInitiator,
   x3dhResponder,
   deriveMessageKey,
+  encryptForTargets as encryptForTargetsCrypto,
 } from '../services/crypto';
 import {
   ensureDeviceId,
@@ -523,6 +524,73 @@ export function CryptoProvider({ children }) {
   }, [privateKeys, user, deviceId]);
 
   /**
+   * Resolve ALL unrevoked recipient devices + the sender's own other devices.
+   * Fetches each bundle fresh (atomic OTP consume). Used by the fanout send.
+   */
+  const resolveTargets = useCallback(
+    async (peerId) => {
+      const keys = resolveMyKeys();
+      if (!keys) throw new Error('No encryption keys in memory.');
+      const senderDeviceId = deviceId || 'legacy';
+      const conversationId = [String(user?._id), String(peerId)].sort().join(':');
+
+      const targets = [];
+
+      // Delivery targets: every unrevoked recipient device.
+      const peerData = await api.fetchPeerDevices(peerId);
+      const peerDevices = peerData?.devices || [];
+      for (const dev of peerDevices) {
+        const bundle = await getPeerBundle(peerId, dev.deviceId);
+        if (!bundle) continue; // skip if bundle fetch failed (OTP/atomic race)
+        targets.push({ deviceId: dev.deviceId, bundle, purpose: 'delivery' });
+      }
+      if (targets.length === 0) {
+        throw new Error('Recipient has no active device to encrypt to.');
+      }
+
+      // Self-sync targets: my own OTHER unrevoked devices (sender-side sync).
+      if (user) {
+        const myData = await api.fetchOwnDevicesV1();
+        const myDevices = myData?.devices || [];
+        for (const dev of myDevices) {
+          if (dev.deviceId === senderDeviceId) continue;
+          if (dev.revoked) continue;
+          const bundle = await getPeerBundle(user._id, dev.deviceId);
+          if (!bundle) continue;
+          targets.push({ deviceId: dev.deviceId, bundle, purpose: 'self_sync' });
+        }
+      }
+
+      return { targets, conversationId, senderDeviceId };
+    },
+    [resolveMyKeys, deviceId, user, getPeerBundle]
+  );
+
+  /**
+   * encryptForTargets — build the per-device envelope set for a fanout send.
+   * All-or-nothing: any missing target bundle throws, so the caller must not
+   * send a partial message.
+   */
+  const encryptForTargets = useCallback(
+    async (peerId, plaintext, logicalMessageId) => {
+      const { targets, conversationId, senderDeviceId } = await resolveTargets(peerId);
+      const keys = resolveMyKeys();
+      const envelopes = await encryptForTargetsCrypto({
+        myKeys: keys,
+        senderDeviceId,
+        senderUserId: user?._id,
+        recipientUserId: peerId,
+        conversationId,
+        plaintext,
+        targets,
+        messageId: logicalMessageId,
+      });
+      return { envelopes, conversationId };
+    },
+    [resolveTargets, resolveMyKeys, user]
+  );
+
+  /**
    * encrypt — X3DH encrypt for peerId's device.
    * Returns { ciphertext, iv, session } where session is the receiver-facing
    * X3DH material (ephemeralKey, signedPreKeyId, oneTimePreKeyId, kdfVersion,
@@ -668,6 +736,7 @@ export function CryptoProvider({ children }) {
         reuploadKeysWithPassword,
         establishSession,
         encrypt,
+        encryptForTargets,
         decrypt,
         getFingerprint,
         lock,

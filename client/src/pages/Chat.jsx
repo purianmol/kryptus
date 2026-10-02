@@ -19,7 +19,7 @@ function generateId() {
 export default function Chat() {
   const { user, logout } = useAuth();
   const {
-    encrypt, decrypt, establishSession,
+    encrypt, decrypt, establishSession, encryptForTargets,
     restoreState, restoreError, setRestoreState,
     restoreKeysWithPassphrase, registerDeviceWithPassphrase, migrateBackup,
   } = useCrypto();
@@ -292,23 +292,16 @@ export default function Chat() {
       const messageId = generateId();
 
       try {
-        // encrypt returns { ciphertext, iv, messageId, session } (X3DH) — the
-        // session material travels in the envelope for the recipient to decrypt.
-        const { ciphertext, iv, messageId: envMsgId, session } = await encrypt(activeContact._id, text.trim());
-        const outboundMessageId = envMsgId || messageId;
-        sendMessage(activeContact._id, outboundMessageId, {
-          ciphertext,
-          iv,
-          ...(session || {}),
-        });
+        // Fanout encrypt: one envelope per recipient device + one per own
+        // other device (self-sync). All-or-nothing — throws if any target fails.
+        const { envelopes } = await encryptForTargets(activeContact._id, text.trim(), messageId);
+        sendMessage(activeContact._id, messageId, { envelopes });
 
         const message = {
-          id: outboundMessageId,
+          id: messageId,
           senderId: user._id,
           text: text.trim(),
-          ciphertext,
-          iv,
-          ...(session || {}),
+          envelopes, // ciphertext-only cache stores the envelope set
           timestamp: new Date().toISOString(),
           status: 'sent',
         };

@@ -355,15 +355,97 @@ export async function x3dhResponder(myKeys, session, senderIdentityKeyB64) {
 
 /**
  * Derive the per-message subkey MK from the session key SK.
- * info = "Kryptus-msg-v1"‖messageId — the messageId is sender-generated and known
- * to both parties at encrypt/decrypt time (the approved plan used seq; seq is
- * server-allocated AFTER encryption, so messageId is the practical equivalent).
+ *
+ * v1 (backward compatible): info = "Kryptus-msg-v1"‖messageId
+ * v2 (amendment §2): the full routing/identity metadata is bound into the HKDF
+ * info so the decrypting device cryptographically authenticates it. A metadata
+ * mismatch yields a different key and secretbox.open() returns null.
+ *
+ * @param {string} skBase64
+ * @param {string} messageId
+ * @param {object} [ctx] { protocolVersion, conversationId, senderId,
+ *                         senderDeviceId, recipientId, recipientDeviceId, purpose }
  */
-export async function deriveMessageKey(skBase64, messageId) {
+export async function deriveMessageKey(skBase64, messageId, ctx) {
   const sk = naclUtil.decodeBase64(skBase64);
-  const info = new TextEncoder().encode(`${MSG_INFO_PREFIX}${messageId}`);
+  let info;
+  if (ctx && ctx.conversationId && ctx.senderDeviceId && ctx.recipientDeviceId) {
+    info = new TextEncoder().encode(
+      [
+        'Kryptus-msg-v2|',
+        ctx.protocolVersion || 1, '|',
+        messageId, '|', ctx.conversationId, '|',
+        ctx.senderId || '', '|', ctx.senderDeviceId, '|',
+        ctx.recipientId || '', '|', ctx.recipientDeviceId, '|',
+        ctx.purpose || 'delivery',
+      ].join('')
+    );
+  } else {
+    // Legacy v1 info — used for pre-existing messages.
+    info = new TextEncoder().encode(`${MSG_INFO_PREFIX}${messageId}`);
+  }
   const mk = await hkdfSha256(sk, new Uint8Array(32), info, 32);
   return naclUtil.encodeBase64(mk);
+}
+
+/**
+ * Encrypt plaintext once per target device.
+ *
+ * Each target gets an INDEPENDENT X3DH envelope: fresh ephemeral, distinct
+ * nonce, its own message key bound to the full routing metadata. Envelopes are
+ * never reused across devices.
+ *
+ * @param {object} myKeys      device private keys (identityKey, signedPreKey)
+ * @param {string} senderDeviceId
+ * @param {string} senderUserId
+ * @param {string} recipientUserId
+ * @param {string} conversationId
+ * @param {string} plaintext
+ * @param {Array<{deviceId: string, bundle: object, purpose: 'delivery'|'self_sync'}>} targets
+ * @returns {Promise<Array<{recipientDeviceId, purpose, ciphertext, iv,
+ *            messageId, ephemeralKey, signedPreKeyId, oneTimePreKeyId, kdfVersion}>>}
+ */
+export async function encryptForTargets({
+  myKeys, senderDeviceId, senderUserId, recipientUserId,
+  conversationId, plaintext, targets, messageId,
+}) {
+  if (!messageId) throw new Error('encryptForTargets requires a logical messageId.');
+  const envelopes = [];
+  for (const target of targets) {
+    const { deviceId: recipientDeviceId, bundle, purpose } = target;
+    if (!bundle) {
+      throw new Error(`No key bundle for target device ${recipientDeviceId}.`);
+    }
+    const { sk, session } = await x3dhInitiator(
+      { identityKey: myKeys.identityKey, signedPreKey: myKeys.signedPreKey },
+      bundle,
+      { senderDeviceId, recipientDeviceId }
+    );
+    const mkey = await deriveMessageKey(sk, messageId, {
+      protocolVersion: 1,
+      conversationId,
+      senderId: senderUserId,
+      senderDeviceId,
+      // Self-sync envelopes are addressed to the sender's own account; delivery
+      // envelopes to the peer's account.
+      recipientId: purpose === 'self_sync' ? senderUserId : recipientUserId,
+      recipientDeviceId,
+      purpose,
+    });
+    const { ciphertext, iv } = encryptMessage(plaintext, mkey);
+    envelopes.push({
+      recipientDeviceId,
+      purpose,
+      ciphertext,
+      iv,
+      messageId,
+      ephemeralKey: session.ephemeralKey,
+      signedPreKeyId: session.signedPreKeyId,
+      oneTimePreKeyId: session.oneTimePreKeyId,
+      kdfVersion: 1,
+    });
+  }
+  return envelopes;
 }
 
 // ── Message Encryption / Decryption ──
