@@ -19,32 +19,32 @@ afterAll(async () => {
 });
 
 describe('Rate limiting', () => {
-  it('allows requests under the key-upload limit', async () => {
-    // keyUploadLimiter: 30 req / 15 min, and a fresh store per worker is not
-    // guaranteed — so verify the *general* apiLimiter (100/15min) doesn't 429
-    // a small number of requests, and that the key-upload limit responds 429
-    // when driven over its cap.
+  it('allows requests under a limit', async () => {
+    // A handful of register calls are all under the auth limiter.
+    let lastStatus = 0;
+    for (let i = 0; i < 3; i++) {
+      const res = await request(app)
+        .post('/api/auth/register')
+        .send({ username: `underlimit${i}_${Date.now()}`, password: 'Password123!' });
+      lastStatus = res.statusCode;
+    }
+    expect(lastStatus).toBe(201);
+  });
+
+  it('rejects backup fetches beyond the backup limiter (20/15min)', async () => {
+    // backupLimiter (not raised in tests): 20 fetches / 15 min / (IP,userId).
+    // A device with no backup returns 404 — the limiter still counts the request.
     const reg = await request(app).post('/api/auth/register').send({
-      username: 'ratelimituser',
+      username: `rluser_${Date.now()}`,
       password: 'Password123!',
     });
     expect(reg.statusCode).toBe(201);
 
-    // Fire just over the keyUploadLimiter cap (30) using a minimal bundle.
-    const key = Buffer.alloc(32, 1).toString('base64');
-    const sig = Buffer.alloc(64, 2).toString('base64');
-    const bundle = {
-      identityKey: key,
-      signedPreKey: { keyId: 1, publicKey: key, signature: sig },
-      oneTimePreKeys: [{ keyId: 1, publicKey: key }, { keyId: 2, publicKey: key }],
-    };
-
     let saw429 = false;
-    for (let i = 0; i < 35; i++) {
+    for (let i = 0; i < 25; i++) {
       const res = await request(app)
-        .post('/api/keys/upload')
-        .set('Authorization', `Bearer ${reg.body.accessToken}`)
-        .send(bundle);
+        .get('/api/v1/keys/backup')
+        .set('Authorization', `Bearer ${reg.body.accessToken}`);
       if (res.statusCode === 429) {
         saw429 = true;
         break;

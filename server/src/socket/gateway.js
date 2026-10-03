@@ -3,6 +3,7 @@ const { ObjectId } = require('mongoose').Types;
 const LogicalMessage = require('../models/LogicalMessage');
 const MessageEnvelope = require('../models/MessageEnvelope');
 const Counter = require('../models/Counter');
+const DeviceBundle = require('../models/DeviceBundle');
 const User = require('../models/User');
 const { runInTransaction } = require('../utils/transaction');
 
@@ -171,46 +172,118 @@ function initializeGateway(io) {
     schedulePresenceBroadcast(io);
 
     // ── send_message handler (registered FIRST so emits are never missed) ──
+    // F2: the payload carries multiple independently encrypted envelopes:
+    //   { recipientId, messageId, envelopes: [{ recipientDeviceId, purpose,
+    //     ciphertext, iv, ephemeralKey, signedPreKeyId, oneTimePreKeyId, kdfVersion }] }
+    // senderId/senderDeviceId are ALWAYS derived from the authenticated socket.
     socket.on('send_message', async (data) => {
       try {
-        const {
-          recipientId,
-          messageId,
-          ciphertext,
-          iv,
-          senderDeviceId,
-          recipientDeviceId,
-          ephemeralKey,
-          signedPreKeyId,
-          oneTimePreKeyId,
-          kdfVersion,
-        } = data;
+        const { recipientId, messageId, envelopes } = data;
 
-        if (!recipientId || !messageId || !ciphertext || !iv) {
-          return socket.emit('error_message', {
-            error: 'Missing required fields: recipientId, messageId, ciphertext, iv',
-          });
+        // The sender identity comes from the verified socket, never the payload.
+        const senderId = userId;
+        const senderDeviceId = deviceId;
+        if (!senderDeviceId) {
+          return socket.emit('error_message', { error: 'Socket is not bound to a device.' });
         }
 
+        if (!recipientId || !messageId || !Array.isArray(envelopes) || envelopes.length === 0) {
+          return socket.emit('error_message', {
+            error: 'Missing required fields: recipientId, messageId, envelopes[]',
+          });
+        }
         if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(messageId)) {
+          return socket.emit('error_message', { error: 'Invalid messageId format. Expected a UUIDv4.' });
+        }
+        if (String(recipientId) === senderId) {
+          return socket.emit('error_message', { error: 'Cannot message yourself.' });
+        }
+        // Bound the fanout (approved design §8.3: ≤8 devices/message).
+        const MAX_ENVELOPES = 8;
+        if (envelopes.length > MAX_ENVELOPES) {
           return socket.emit('error_message', {
-            error: 'Invalid messageId format. Expected a UUIDv4.',
+            error: `Too many envelopes (max ${MAX_ENVELOPES}).`,
           });
         }
 
-        const conversationId = conversationKey(userId, recipientId);
-        // Phase 4: envelopes are addressed per recipient device.
-        const envDevice = recipientDeviceId || 'legacy';
-        const envelopeId = `${messageId}:${envDevice}`;
+        const conversationId = conversationKey(senderId, recipientId);
 
-        // ── Persist-then-relay: durable write first, notify after ──
-        const { seq, alreadyExisting } = await runInTransaction(async (session) => {
+        // ── Authorization: sender device owned+unrevoked; conversation friends ──
+        const [senderBundle, senderUser] = await Promise.all([
+          DeviceBundle.findOne({ userId: senderId, deviceId: senderDeviceId, revokedAt: null }).lean(),
+          User.findById(senderId).lean(),
+        ]);
+        if (!senderBundle) {
+          return socket.emit('error_message', { error: 'Sender device is not registered or was revoked.' });
+        }
+        const isFriend = senderUser.friends.some(
+          (f) => String(f.userId) === String(recipientId) && f.status === 'accepted'
+        );
+        if (!isFriend) {
+          return socket.emit('error_message', { error: 'You are not authorized to message this user.' });
+        }
+
+        // ── Per-envelope target validation ──
+        const seenTargets = new Set();
+        for (const env of envelopes) {
+          const { recipientDeviceId: targetDevice, purpose, ciphertext, iv } = env;
+          if (!targetDevice || !ciphertext || !iv) {
+            return socket.emit('error_message', { error: 'Each envelope needs recipientDeviceId, ciphertext, iv.' });
+          }
+          if (purpose !== 'delivery' && purpose !== 'self_sync') {
+            return socket.emit('error_message', { error: `Invalid envelope purpose: ${purpose}` });
+          }
+          if (seenTargets.has(targetDevice)) {
+            return socket.emit('error_message', { error: `Duplicate target device: ${targetDevice}` });
+          }
+          seenTargets.add(targetDevice);
+          if (typeof env.kdfVersion !== 'number' || env.kdfVersion < 0) {
+            return socket.emit('error_message', { error: 'Invalid kdfVersion.' });
+          }
+        }
+
+        // Verify target ownership + revoked status in one batch (delivery → recipient,
+        // self_sync → sender, and self_sync must not target the sending device).
+        const targetDevices = await DeviceBundle.find({
+          deviceId: { $in: [...seenTargets] },
+          revokedAt: null,
+        }).lean();
+        const targetByDevice = new Map(targetDevices.map((d) => [d.deviceId, d]));
+
+        for (const env of envelopes) {
+          const t = targetByDevice.get(env.recipientDeviceId);
+          if (!t) {
+            return socket.emit('error_message', {
+              error: `Target device ${env.recipientDeviceId} is not registered or was revoked.`,
+            });
+          }
+          if (env.purpose === 'delivery' && String(t.userId) !== String(recipientId)) {
+            return socket.emit('error_message', {
+              error: `Delivery target ${env.recipientDeviceId} does not belong to the recipient.`,
+            });
+          }
+          if (env.purpose === 'self_sync') {
+            if (String(t.userId) !== senderId) {
+              return socket.emit('error_message', {
+                error: `Self-sync target ${env.recipientDeviceId} does not belong to the sender.`,
+              });
+            }
+            if (env.recipientDeviceId === senderDeviceId) {
+              return socket.emit('error_message', {
+                error: 'Self-sync target cannot be the sending device itself.',
+              });
+            }
+          }
+        }
+
+        // ── Atomic persistence: one logical message + all envelopes ──
+        const txnResult = await runInTransaction(async (session) => {
           const existing = await LogicalMessage.findById(messageId).session(session);
           if (existing) {
-            return { seq: existing.seq, alreadyExisting: true };
+            // Idempotent retry: preserve seq; never re-create envelopes.
+            return { seq: existing.seq, createdEnvelopes: [], replayedEnvelopes: [] };
           }
 
-          // Allocate a monotonic per-conversation sequence number (atomic $inc).
           const counter = await Counter.findByIdAndUpdate(
             conversationId,
             { $inc: { value: 1 } },
@@ -219,65 +292,76 @@ function initializeGateway(io) {
           const seq = counter.value;
 
           await LogicalMessage.create(
-            [{ _id: messageId, conversationId, senderId: userId, recipientId, seq }],
+            [{ _id: messageId, conversationId, senderId, recipientId, seq }],
             { session }
           );
 
-          // Phase 4: one envelope per (message, recipient device), carrying the
-          // X3DH session material (kdfVersion 1) or legacy identity-ECDH (0).
           await MessageEnvelope.create(
-            [{
-              _id: envelopeId,
+            envelopes.map((env) => ({
+              _id: `${messageId}:${env.recipientDeviceId}`,
               messageId,
               conversationId,
-              senderId: userId,
-              recipientId,
-              senderDeviceId: senderDeviceId || 'legacy',
-              recipientDeviceId: recipientDeviceId || null,
-              ciphertext,
-              iv,
-              ephemeralKey: ephemeralKey || undefined,
-              signedPreKeyId: signedPreKeyId || undefined,
-              oneTimePreKeyId: oneTimePreKeyId || undefined,
-              kdfVersion: kdfVersion || 0,
+              senderId,
+              recipientId: env.purpose === 'self_sync' ? senderId : recipientId,
+              senderDeviceId,
+              recipientDeviceId: env.recipientDeviceId,
+              purpose: env.purpose,
+              ciphertext: env.ciphertext,
+              iv: env.iv,
+              ephemeralKey: env.ephemeralKey || undefined,
+              signedPreKeyId: env.signedPreKeyId || undefined,
+              oneTimePreKeyId: env.oneTimePreKeyId || undefined,
+              kdfVersion: env.kdfVersion,
               status: 'QUEUED',
-            }],
-            { session }
+            })),
+            { session, ordered: true }
           );
 
-          return { seq };
+          return {
+            seq,
+            createdEnvelopes: envelopes.map((e) => `${messageId}:${e.recipientDeviceId}`),
+            replayedEnvelopes: [],
+          };
         });
 
-    // ── send_message relay (AFTER durable write) ──
-        // Fan out to ALL of the recipient's online devices (Phase 5 §7.2).
-        const recipientDevices = connectionRegistry.get(recipientId);
-        if (recipientDevices) {
-          for (const sockets of recipientDevices.values()) {
+        // ── Device-specific relay (AFTER durable write) ──
+        // Each envelope goes ONLY to sockets of its intended recipient device.
+        const { seq, createdEnvelopes, replayedEnvelopes } = txnResult;
+
+        for (const env of envelopes) {
+          const targetUser = env.purpose === 'self_sync' ? senderId : recipientId;
+          const targetDevice = env.recipientDeviceId;
+          const devices = connectionRegistry.get(targetUser);
+          const sockets = devices && devices.get(targetDevice);
+          if (sockets) {
             for (const socketId of sockets) {
+              // Never send a sender's self_sync envelope back to the sending device.
+              if (env.purpose === 'self_sync' && socketId === socket.id) continue;
               io.to(socketId).emit('receive_message', {
                 messageId,
                 seq,
-                envelopeId,
-                senderId: userId,
-                senderDeviceId: senderDeviceId || 'legacy',
-                recipientDeviceId: recipientDeviceId || null,
-                ciphertext,
-                iv,
-                ephemeralKey: ephemeralKey || undefined,
-                signedPreKeyId: signedPreKeyId || undefined,
-                oneTimePreKeyId: oneTimePreKeyId || undefined,
-                kdfVersion: kdfVersion || 0,
+                envelopeId: `${messageId}:${targetDevice}`,
+                senderId,
+                senderDeviceId,
+                recipientDeviceId: targetDevice,
+                purpose: env.purpose,
+                ciphertext: env.ciphertext,
+                iv: env.iv,
+                ephemeralKey: env.ephemeralKey || undefined,
+                signedPreKeyId: env.signedPreKeyId || undefined,
+                oneTimePreKeyId: env.oneTimePreKeyId || undefined,
+                kdfVersion: env.kdfVersion,
                 createdAt: new Date(),
               });
             }
           }
+          // Offline targets keep their QUEUED envelope (retrievable in F3).
         }
 
-        // Confirm to sender that message was durably accepted
-        socket.emit('msg_sent', { messageId, seq, alreadyExisting, envelopeId });
+        socket.emit('msg_sent', { messageId, seq, createdEnvelopes, replayedEnvelopes });
       } catch (error) {
         console.error('send_message error:', error);
-        socket.emit('error_message', { error: 'Failed to send message.' });
+        socket.emit('error_message', { error: `Failed to send message. ${error.message || ''}` });
       }
     });
 

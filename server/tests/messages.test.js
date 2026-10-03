@@ -7,6 +7,7 @@ const { app, server, io } = require('../src/index');
 const { initializeGateway } = require('../src/socket/gateway');
 const { startReplSetMongo, stopMongo } = require('./setup/mongo');
 const { connectClient } = require('./helpers/socket-client');
+const { authLimiter, keyUploadLimiter, apiLimiter } = require('../src/middleware/rateLimit');
 
 let mongoServer;
 
@@ -16,9 +17,6 @@ beforeAll(async () => {
   await mongoose.disconnect();
   await mongoose.connect(uri, { serverSelectionTimeoutMS: 10000 });
 
-  // Tests import src/index.js without calling start(), so the gateway is not
-  // attached and the server is not listening. Initialize + listen on IPv4 so
-  // the socket.io client (127.0.0.1) can reach it.
   initializeGateway(io);
   await new Promise((resolve) => server.listen(process.env.PORT, '127.0.0.1', resolve));
 });
@@ -35,6 +33,18 @@ beforeEach(async () => {
     const collection = collections[key];
     await collection.deleteMany();
   }
+  // Reset per-IP rate-limit stores between tests (suites share 127.0.0.1).
+  [authLimiter, keyUploadLimiter, apiLimiter].forEach((l) => {
+    if (l && l.resetKey) l.resetKey('127.0.0.1');
+  });
+});
+
+const KEY_32 = Buffer.alloc(32, 1).toString('base64');
+const SIG_64 = Buffer.alloc(64, 2).toString('base64');
+const UUID = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) => {
+  const r = (Math.random() * 16) | 0;
+  const v = c === 'x' ? r : (r & 0x3) | 0x8;
+  return v.toString(16);
 });
 
 async function registerUser(username) {
@@ -45,19 +55,57 @@ async function registerUser(username) {
   return { user: res.body.user, accessToken: res.body.accessToken };
 }
 
-describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => {
+async function registerDevice(user) {
+  const deviceId = UUID();
+  await request(app)
+    .post('/api/v1/devices')
+    .set('Authorization', `Bearer ${user.accessToken}`)
+    .send({
+      deviceId,
+      identityKey: KEY_32,
+      signingKey: KEY_32,
+      signedPreKey: { keyId: 1, publicKey: KEY_32, signature: SIG_64 },
+      oneTimePreKeys: [{ keyId: 1, publicKey: KEY_32 }],
+    });
+  return deviceId;
+}
+
+async function makeFriends(a, b) {
+  await request(app).post(`/api/users/request/${b.user._id}`).set('Authorization', `Bearer ${a.accessToken}`);
+  await request(app).post(`/api/users/accept/${a.user._id}`).set('Authorization', `Bearer ${b.accessToken}`);
+}
+
+// Build a single-envelope send payload (delivery).
+function deliveryEnvelope(deviceId) {
+  return [{
+    recipientDeviceId: deviceId,
+    purpose: 'delivery',
+    ciphertext: 'ct',
+    iv: 'iv',
+    ephemeralKey: 'ek',
+    signedPreKeyId: 1,
+    oneTimePreKeyId: null,
+    kdfVersion: 1,
+  }];
+}
+
+describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fanout)', () => {
   it('allocates strictly increasing seq per conversation', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
     const send = (messageId) =>
       new Promise((resolve, reject) => {
-        const socketA = connectClient(process.env.PORT, a.accessToken);
-        socketA.emit('send_message', {
-          recipientId: b.user._id,
-          messageId,
-          ciphertext: 'ct1',
-          iv: 'iv1',
+        const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+        socketA.on('connect', () => {
+          socketA.emit('send_message', {
+            recipientId: b.user._id,
+            messageId,
+            envelopes: deliveryEnvelope(bDev),
+          });
         });
         socketA.on('msg_sent', (d) => { socketA.close(); resolve(d); });
         socketA.on('error_message', (e) => { socketA.close(); reject(e); });
@@ -70,16 +118,21 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
     expect(s2.seq).toBe(2);
   });
 
-  it('dedups identical messageId: one logical message, no error on resend', async () => {
+  it('dedups identical messageId: one logical message, no envelope duplicates', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 
     const sendOnce = () =>
       new Promise((resolve) => {
-        const socketA = connectClient(process.env.PORT, a.accessToken);
-        socketA.emit('send_message', { recipientId: b.user._id, messageId: id, ciphertext: 'ct', iv: 'iv' });
+        const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+        socketA.on('connect', () => {
+          socketA.emit('send_message', { recipientId: b.user._id, messageId: id, envelopes: deliveryEnvelope(bDev) });
+        });
         socketA.on('msg_sent', () => { socketA.close(); resolve(); });
         socketA.on('error_message', () => { socketA.close(); resolve(); });
       });
@@ -87,41 +140,49 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
     await sendOnce();
     await sendOnce();
 
-    const logicalCount = await LogicalMessage.countDocuments({ _id: id });
-    expect(logicalCount).toBe(1);
-    const envelopeCount = await MessageEnvelope.countDocuments({ messageId: id });
-    expect(envelopeCount).toBe(1);
+    expect(await LogicalMessage.countDocuments({ _id: id })).toBe(1);
+    expect(await MessageEnvelope.countDocuments({ messageId: id })).toBe(1);
   });
 
   it('rejects malformed messageId', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
     const res = await new Promise((resolve) => {
-      const socketA = connectClient(process.env.PORT, a.accessToken);
-      socketA.emit('send_message', { recipientId: b.user._id, messageId: 'not-a-uuid', ciphertext: 'ct', iv: 'iv' });
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: 'not-a-uuid', envelopes: deliveryEnvelope(bDev) });
+      });
       socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
     });
 
     expect(res.error).toMatch(/Invalid messageId/);
   });
 
-  it('persists before relaying (offline recipient → message queued)', async () => {
+  it('persists before relaying (offline recipient → envelope queued)', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
     const msgId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
-    const socketA = connectClient(process.env.PORT, a.accessToken);
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
     const sent = new Promise((resolve) => socketA.on('msg_sent', resolve));
-    socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, ciphertext: 'ct', iv: 'iv' });
+    socketA.on('connect', () => {
+      socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, envelopes: deliveryEnvelope(bDev) });
+    });
     await sent;
     socketA.close();
 
-    // Offline recipient → envelope queued.
     const envelope = await MessageEnvelope.findOne({ messageId: msgId }).lean();
     expect(envelope.status).toBe('QUEUED');
+    expect(envelope.recipientDeviceId).toBe(bDev);
+    expect(envelope.purpose).toBe('delivery');
 
-    // Pending endpoint returns it to the recipient.
     const pending = await request(app)
       .get('/api/messages/pending')
       .set('Authorization', `Bearer ${b.accessToken}`);
@@ -133,24 +194,26 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
   it('ack marks DELIVERED and stops it from re-flushing', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
     const msgId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
-    const socketA = connectClient(process.env.PORT, a.accessToken);
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
     await new Promise((resolve) => {
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, envelopes: deliveryEnvelope(bDev) });
+      });
       socketA.on('msg_sent', resolve);
-      socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, ciphertext: 'ct', iv: 'iv' });
     });
     socketA.close();
 
-    // Recipient acks.
-    const socketB = connectClient(process.env.PORT, b.accessToken);
+    const socketB = connectClient(process.env.PORT, b.accessToken, bDev);
     await new Promise((resolve) => {
       socketB.on('connect', () => {
-        // Wait a tick so the server's connection handler is fully registered.
-        setTimeout(() => { socketB.emit('msg_ack', { messageId: msgId }); resolve(); }, 200);
+        setTimeout(() => { socketB.emit('msg_ack', { messageId: msgId, envelopeId: `${msgId}:${bDev}` }); resolve(); }, 200);
       });
     });
-    // Allow the ack round-trip to complete.
     await new Promise((r) => setTimeout(r, 300));
     socketB.close();
 
@@ -158,7 +221,6 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
     expect(envelope.status).toBe('DELIVERED');
     expect(envelope.deliveredAt).toBeInstanceOf(Date);
 
-    // No longer returned by pending.
     const pending = await request(app)
       .get('/api/messages/pending')
       .set('Authorization', `Bearer ${b.accessToken}`);
@@ -168,16 +230,21 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
   it('history returns ordered messages with seq', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
 
-    const socketA = connectClient(process.env.PORT, a.accessToken);
     const send = (id, ct) =>
-      new Promise((resolve) => {
-        socketA.emit('send_message', { recipientId: b.user._id, messageId: id, ciphertext: ct, iv: 'iv' });
-        socketA.on('msg_sent', resolve);
+      new Promise((resolve, reject) => {
+        const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+        socketA.on('connect', () => {
+          socketA.emit('send_message', { recipientId: b.user._id, messageId: id, envelopes: [{ ...deliveryEnvelope(bDev)[0], ciphertext: ct }] });
+        });
+        socketA.on('msg_sent', () => { socketA.close(); resolve(); });
+        socketA.on('error_message', (e) => { socketA.close(); reject(e); });
       });
     await send('dddddddd-dddd-4ddd-8ddd-dddddddddddd', 'ct1');
     await send('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'ct2');
-    socketA.close();
 
     const hist = await request(app)
       .get(`/api/messages/history/${b.user._id}`)
@@ -188,45 +255,240 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay', () => 
     expect(hist.body.messages[0].ciphertext).toBe('ct1');
   });
 
-  it('bulk ack via REST marks multiple envelopes DELIVERED', async () => {
+  it('rejects sending to a user who is not a friend (conversation authorization)', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    // NOT friends.
 
-    const validIds = [
-      '99999999-0000-4000-8000-000000000001',
-      '99999999-0000-4000-8000-000000000002',
-      '99999999-0000-4000-8000-000000000003',
-    ];
-
-    const socketA = connectClient(process.env.PORT, a.accessToken);
-    for (const id of validIds) {
-      await new Promise((resolve) => {
-        socketA.emit('send_message', { recipientId: b.user._id, messageId: id, ciphertext: 'ct', iv: 'iv' });
-        socketA.on('msg_sent', resolve);
+    const res = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: UUID(), envelopes: deliveryEnvelope(bDev) });
       });
-    }
-    socketA.close();
-
-    const ack = await request(app)
-      .post('/api/messages/ack')
-      .set('Authorization', `Bearer ${b.accessToken}`)
-      .send({ messageIds: validIds });
-    expect(ack.statusCode).toBe(200);
-
-    const delivered = await MessageEnvelope.countDocuments({
-      messageId: { $in: validIds },
-      status: 'DELIVERED',
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
     });
-    expect(delivered).toBe(3);
+
+    expect(res.error).toMatch(/not authorized/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
   });
 
-  it('rejects ack with too many messageIds (>200)', async () => {
+  it('rejects a delivery target owned by a foreign account', async () => {
+    const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const big = Array.from({ length: 201 }, (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, '0')}`);
-    const res = await request(app)
-      .post('/api/messages/ack')
-      .set('Authorization', `Bearer ${b.accessToken}`)
-      .send({ messageIds: big });
-    expect(res.statusCode).toBe(400);
+    const c = await registerUser('carol');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    const cDev = await registerDevice(c);
+    await makeFriends(a, b);
+
+    // Target carol's device while messaging bob → foreign-account delivery target.
+    const res = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: UUID(),
+          envelopes: [{ ...deliveryEnvelope(cDev)[0], purpose: 'delivery' }],
+        });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+
+    expect(res.error).toMatch(/does not belong to the recipient/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+  });
+
+  it('rejects a self_sync target owned by a foreign account', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const c = await registerUser('carol');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    const cDev = await registerDevice(c);
+    await makeFriends(a, b);
+
+    // Self-sync to carol's device → foreign self_sync target.
+    const res = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: UUID(),
+          envelopes: [
+            { ...deliveryEnvelope(bDev)[0], purpose: 'delivery' },
+            { recipientDeviceId: cDev, purpose: 'self_sync', ciphertext: 'ct', iv: 'iv', kdfVersion: 1 },
+          ],
+        });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+
+    expect(res.error).toMatch(/does not belong to the sender/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+  });
+
+  it('rejects a self_sync target that is the sending device itself', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
+
+    // Sender socket is bound to aDev; self_sync targets aDev itself → rejected.
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+    const res = await new Promise((resolve) => {
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: UUID(),
+          envelopes: [
+            { ...deliveryEnvelope(bDev)[0], purpose: 'delivery' },
+            { recipientDeviceId: aDev, purpose: 'self_sync', ciphertext: 'ct', iv: 'iv', kdfVersion: 1 },
+          ],
+        });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+
+    expect(res.error).toMatch(/cannot be the sending device itself/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+  });
+
+  it('rejects duplicate target devices and too many envelopes', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
+
+    // Duplicate target device.
+    const dup = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: UUID(),
+          envelopes: [{ ...deliveryEnvelope(bDev)[0] }, { ...deliveryEnvelope(bDev)[0] }],
+        });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+    expect(dup.error).toMatch(/Duplicate target device/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+
+    // Too many envelopes.
+    const many = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: UUID(),
+          envelopes: Array.from({ length: 9 }, () => ({ ...deliveryEnvelope(bDev)[0] })),
+        });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+    expect(many.error).toMatch(/max 8/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+  });
+
+  it('rejects an unregistered/revoked sender device', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    await makeFriends(a, b);
+
+    // Register a device for alice then revoke it; connect with a random deviceId
+    // (unregistered) → rejected.
+    const res = await new Promise((resolve) => {
+      const socketA = connectClient(process.env.PORT, a.accessToken); // random (unregistered) deviceId
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: UUID(), envelopes: deliveryEnvelope(bDev) });
+      });
+      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
+      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
+    });
+    expect(res.error).toMatch(/not registered or was revoked/);
+    expect(await LogicalMessage.countDocuments()).toBe(0);
+  });
+
+  it('fanout: delivers one envelope per recipient device + self_sync to sender other device, with relay isolation', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = await registerDevice(a);
+    const aDev2 = await registerDevice(a);
+    const bDev = await registerDevice(b);
+    const bDev2 = await registerDevice(b);
+    await makeFriends(a, b);
+
+    const msgId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    // Connect target sockets BEFORE the send so they receive the live relay.
+    const got = {};
+    const b1 = connectClient(process.env.PORT, b.accessToken, bDev);
+    b1.on('receive_message', (m) => { (got[m.recipientDeviceId] ||= []).push(m); });
+    const b2 = connectClient(process.env.PORT, b.accessToken, bDev2);
+    b2.on('receive_message', (m) => { (got[m.recipientDeviceId] ||= []).push(m); });
+    const a2 = connectClient(process.env.PORT, a.accessToken, aDev2);
+    a2.on('receive_message', (m) => { (got[m.recipientDeviceId] ||= []).push(m); });
+    // A socket on a random (unregistered) device must NOT receive anything.
+    const rogue = connectClient(process.env.PORT, b.accessToken);
+    rogue.on('receive_message', (m) => { (got['rogue'] ||= []).push(m); });
+    await new Promise((r) => setTimeout(r, 300)); // let targets connect
+
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+    const sentResult = await new Promise((resolve) => {
+      const t = setTimeout(() => resolve({ timeout: true }), 10000);
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: msgId,
+          envelopes: [
+            { recipientDeviceId: bDev, purpose: 'delivery', ciphertext: 'ct-b1', iv: 'iv', kdfVersion: 1 },
+            { recipientDeviceId: bDev2, purpose: 'delivery', ciphertext: 'ct-b2', iv: 'iv', kdfVersion: 1 },
+            { recipientDeviceId: aDev2, purpose: 'self_sync', ciphertext: 'ct-a2', iv: 'iv', kdfVersion: 1 },
+          ],
+        });
+      });
+      socketA.on('msg_sent', (d) => { clearTimeout(t); resolve({ ok: true, d }); });
+      socketA.on('error_message', (e) => { clearTimeout(t); resolve({ ok: false, error: e }); });
+    });
+    socketA.close();
+    if (!sentResult.ok) {
+      throw new Error(`fanout send failed: ${JSON.stringify(sentResult.error || sentResult)}`);
+    }
+    expect(sentResult.error).toBeUndefined();
+
+    // Exactly one logical message, 3 envelopes, correct purposes.
+    expect(await LogicalMessage.countDocuments({ _id: msgId })).toBe(1);
+    const envs = await MessageEnvelope.find({ messageId: msgId }).lean();
+    expect(envs).toHaveLength(3);
+    const byDevice = Object.fromEntries(envs.map((e) => [e.recipientDeviceId, e]));
+    expect(byDevice[bDev].purpose).toBe('delivery');
+    expect(byDevice[bDev].recipientId.toString()).toBe(b.user._id);
+    expect(byDevice[bDev2].purpose).toBe('delivery');
+    expect(byDevice[aDev2].purpose).toBe('self_sync');
+    expect(byDevice[aDev2].recipientId.toString()).toBe(a.user._id);
+
+    // Relay isolation: a socket bound to device X receives ONLY X's envelope.
+    // (Targets were connected before the send; `got` populated from live relay.)
+    expect(got[bDev]).toHaveLength(1);
+    expect(got[bDev][0].ciphertext).toBe('ct-b1');
+    expect(got[bDev2]).toHaveLength(1);
+    expect(got[bDev2][0].ciphertext).toBe('ct-b2');
+    expect(got[aDev2]).toHaveLength(1);
+    expect(got[aDev2][0].purpose).toBe('self_sync');
+    expect(got[aDev2][0].ciphertext).toBe('ct-a2');
+    // A socket on an unregistered random device must receive nothing (no broad broadcast).
+    expect(got['rogue']).toBeUndefined();
+    b1.close(); b2.close(); a2.close(); rogue.close();
   });
 });

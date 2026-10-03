@@ -39,6 +39,12 @@ const MessageEnvelopeSchema = new Schema({
     type: String,
     required: true,
   },
+  // 'delivery' = recipient-device envelope; 'self_sync' = sender's other device.
+  purpose: {
+    type: String,
+    enum: ['delivery', 'self_sync'],
+    default: 'delivery',
+  },
   recipientDeviceId: {
     type: String,
     default: null, // null = legacy/format-0 placeholder (Phase 1+ backfill)
