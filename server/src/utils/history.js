@@ -32,7 +32,7 @@ function mergeBySeq(a, b) {
  * Returns rows shaped { messageId, seq, senderId, recipientId, senderDeviceId,
  * ciphertext, iv, kdfVersion, status, createdAt }.
  */
-async function historyFor(userId, peerId) {
+async function historyFor(userId, peerId, deviceId) {
   const conv = conversationKey(userId, peerId);
   const newRows = await (async () => {
     const logicals = await LogicalMessage.find({ conversationId: conv })
@@ -40,9 +40,15 @@ async function historyFor(userId, peerId) {
       .lean();
     if (logicals.length === 0) return [];
     const envelopes = await MessageEnvelope.find({ conversationId: conv }).lean();
-    const byMessageId = new Map(envelopes.map((e) => [e.messageId, e]));
+
     return logicals.map((l) => {
-      const env = byMessageId.get(l._id) || {};
+      // F3: this device gets ITS envelope (delivery for received, self_sync for
+      // sent). v1 legacy envelopes (recipientDeviceId null) are device-agnostic.
+      const env =
+        envelopes.find((e) => e.messageId === l._id && e.recipientDeviceId === deviceId) ||
+        envelopes.find((e) => e.messageId === l._id && e.recipientDeviceId == null) ||
+        envelopes.find((e) => e.messageId === l._id) ||
+        {};
       return {
         messageId: l._id,
         seq: l.seq,
@@ -50,6 +56,7 @@ async function historyFor(userId, peerId) {
         recipientId: l.recipientId.toString(),
         senderDeviceId: env.senderDeviceId || 'legacy',
         recipientDeviceId: env.recipientDeviceId || null,
+        purpose: env.purpose || 'delivery',
         ciphertext: env.ciphertext,
         iv: env.iv,
         ephemeralKey: env.ephemeralKey || null,
@@ -94,12 +101,14 @@ async function historyFor(userId, peerId) {
 }
 
 /**
- * Pending (undelivered) envelopes for a recipient.
- * Legacy QUEUED rows are included when dual-read is enabled.
+ * Pending (undelivered) envelopes for a recipient DEVICE.
+ * F3: scoped to the authenticated device — never returns another device's
+ * envelopes. Legacy QUEUED rows included while dual-read is enabled.
  */
-async function pendingFor(userId) {
+async function pendingFor(userId, deviceId) {
   const newRows = await MessageEnvelope.find({
     recipientId: userId,
+    recipientDeviceId: deviceId || null,
     status: 'QUEUED',
   })
     .sort({ createdAt: 1, _id: 1 })

@@ -32,6 +32,7 @@ const authenticate = (req, res, next) => {
   req.user = {
     userId: decoded.userId,
     username: decoded.username,
+    deviceId: decoded.deviceId || null, // F3: authenticated device context
   };
   next();
 };

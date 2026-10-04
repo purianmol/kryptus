@@ -7,11 +7,17 @@ const User = require('../models/User');
 const Session = require('../models/Session');
 
 /**
- * Generate JWT access token (short-lived, stateless)
+ * Generate JWT access token (short-lived, stateless).
+ * deviceId is bound into the token so REST endpoints have authenticated
+ * device context (F3) without trusting a client-supplied query parameter.
  */
-function generateAccessToken(user) {
+function generateAccessToken(user, deviceId) {
   return jwt.sign(
-    { userId: user._id.toString(), username: user.username },
+    {
+      userId: user._id.toString(),
+      username: user.username,
+      deviceId: deviceId || undefined,
+    },
     process.env.JWT_SECRET,
     { expiresIn: process.env.JWT_EXPIRY || '15m' }
   );
@@ -81,7 +87,7 @@ router.post('/register', async (req, res) => {
     // Optional Phase 1 device binding: client sends deviceId on register so the
     // session row carries the device; the per-device token is issued separately
     // via POST /api/v1/devices.
-    const accessToken = generateAccessToken(user);
+    const accessToken = generateAccessToken(user, deviceId);
     const refreshToken = await createSession(user, req.headers['user-agent'], { deviceId });
 
     res.status(201).json({
@@ -122,7 +128,7 @@ router.post('/login', async (req, res) => {
     user.lastSeenAt = new Date();
     await user.save();
 
-    const accessToken = generateAccessToken(user);
+    const accessToken = generateAccessToken(user, deviceId);
     const refreshToken = await createSession(user, req.headers['user-agent'], { deviceId });
 
     res.json({
@@ -205,7 +211,7 @@ router.post('/refresh', async (req, res) => {
     session.issuedAt = new Date();
     await session.save();
 
-    const accessToken = generateAccessToken(user);
+    const accessToken = generateAccessToken(user, session.deviceId);
 
     res.json({
       accessToken,

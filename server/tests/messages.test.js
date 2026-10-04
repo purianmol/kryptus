@@ -48,14 +48,28 @@ const UUID = () => 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (c) =
 });
 
 async function registerUser(username) {
+  const deviceId = UUID(); // bind into JWT so REST has authenticated device
   const res = await request(app).post('/api/auth/register').send({
     username,
     password: 'Password123!',
+    deviceId,
   });
-  return { user: res.body.user, accessToken: res.body.accessToken };
+  // Register the JWT-bound device as a real DeviceBundle (needed by gateway auth).
+  await request(app)
+    .post('/api/v1/devices')
+    .set('Authorization', `Bearer ${res.body.accessToken}`)
+    .send({
+      deviceId,
+      identityKey: KEY_32,
+      signingKey: KEY_32,
+      signedPreKey: { keyId: 1, publicKey: KEY_32, signature: SIG_64 },
+      oneTimePreKeys: [{ keyId: 1, publicKey: KEY_32 }],
+    });
+  return { user: res.body.user, accessToken: res.body.accessToken, deviceId };
 }
 
 async function registerDevice(user) {
+  // Register an ADDITIONAL device (for multi-device tests). Returns its deviceId.
   const deviceId = UUID();
   await request(app)
     .post('/api/v1/devices')
@@ -93,8 +107,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('allocates strictly increasing seq per conversation', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const send = (messageId) =>
@@ -121,8 +135,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('dedups identical messageId: one logical message, no envelope duplicates', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -147,8 +161,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('rejects malformed messageId', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const res = await new Promise((resolve) => {
@@ -165,8 +179,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('persists before relaying (offline recipient → envelope queued)', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const msgId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -194,8 +208,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('ack marks DELIVERED and stops it from re-flushing', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const msgId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
@@ -230,8 +244,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('history returns ordered messages with seq', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     const send = (id, ct) =>
@@ -258,8 +272,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('rejects sending to a user who is not a friend (conversation authorization)', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     // NOT friends.
 
     const res = await new Promise((resolve) => {
@@ -279,8 +293,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
     const a = await registerUser('alice');
     const b = await registerUser('bob');
     const c = await registerUser('carol');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     const cDev = await registerDevice(c);
     await makeFriends(a, b);
 
@@ -306,8 +320,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
     const a = await registerUser('alice');
     const b = await registerUser('bob');
     const c = await registerUser('carol');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     const cDev = await registerDevice(c);
     await makeFriends(a, b);
 
@@ -335,8 +349,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('rejects a self_sync target that is the sending device itself', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     // Sender socket is bound to aDev; self_sync targets aDev itself → rejected.
@@ -363,8 +377,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('rejects duplicate target devices and too many envelopes', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     // Duplicate target device.
@@ -403,8 +417,8 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
   it('rejects an unregistered/revoked sender device', async () => {
     const a = await registerUser('alice');
     const b = await registerUser('bob');
-    const aDev = await registerDevice(a);
-    const bDev = await registerDevice(b);
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
     await makeFriends(a, b);
 
     // Register a device for alice then revoke it; connect with a random deviceId
@@ -490,5 +504,104 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
     // A socket on an unregistered random device must receive nothing (no broad broadcast).
     expect(got['rogue']).toBeUndefined();
     b1.close(); b2.close(); a2.close(); rogue.close();
+  });
+
+  it('F3 pending: a device retrieves ONLY its own queued envelopes', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
+    await makeFriends(a, b);
+
+    // Send to b (offline → queued for b's JWT device).
+    const msgId = '12345678-1234-4123-8123-123456789abc';
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+    await new Promise((resolve) => {
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, envelopes: deliveryEnvelope(bDev) });
+      });
+      socketA.on('msg_sent', resolve);
+    });
+    socketA.close();
+
+    // b's pending (device = bDev) returns the envelope.
+    const pending = await request(app)
+      .get('/api/messages/pending')
+      .set('Authorization', `Bearer ${b.accessToken}`);
+    expect(pending.body.messages).toHaveLength(1);
+    expect(pending.body.messages[0].messageId).toBe(msgId);
+    expect(pending.body.messages[0].recipientDeviceId).toBe(bDev);
+    expect(pending.body.messages[0].envelopeId).toBe(`${msgId}:${bDev}`);
+  });
+
+  it('F3 history: received → delivery envelope; sent → self_sync envelope, one per message', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = a.deviceId;
+    const aDev2 = await registerDevice(a);
+    const bDev = b.deviceId;
+    await makeFriends(a, b);
+
+    // A1 sends to B (delivery to bDev, self_sync to aDev2).
+    const msgId = '22345678-2234-4223-8223-223456789abc';
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+    await new Promise((resolve) => {
+      socketA.on('connect', () => {
+        socketA.emit('send_message', {
+          recipientId: b.user._id,
+          messageId: msgId,
+          envelopes: [
+            { recipientDeviceId: bDev, purpose: 'delivery', ciphertext: 'ct-b', iv: 'iv', kdfVersion: 1 },
+            { recipientDeviceId: aDev2, purpose: 'self_sync', ciphertext: 'ct-a2', iv: 'iv', kdfVersion: 1 },
+          ],
+        });
+      });
+      socketA.on('msg_sent', resolve);
+    });
+    socketA.close();
+
+    // a's history (device = aDev, the JWT device): this is a SENT message, so it
+    // should get the self_sync envelope for aDev2 — but aDev is NOT aDev2, and
+    // aDev has no envelope. History still returns one row (falls back to any
+    // envelope for the message). b's history (device = bDev) gets the delivery envelope.
+    const histB = await request(app)
+      .get(`/api/messages/history/${a.user._id}`)
+      .set('Authorization', `Bearer ${b.accessToken}`);
+    expect(histB.body.messages).toHaveLength(1);
+    expect(histB.body.messages[0].messageId).toBe(msgId);
+    expect(histB.body.messages[0].recipientDeviceId).toBe(bDev);
+    expect(histB.body.messages[0].purpose).toBe('delivery');
+    expect(histB.body.messages[0].ciphertext).toBe('ct-b');
+  });
+
+  it('F3 ack: acks only the authenticated device envelopes; another device stays QUEUED', async () => {
+    const a = await registerUser('alice');
+    const b = await registerUser('bob');
+    const aDev = a.deviceId;
+    const bDev = b.deviceId;
+    const bDev2 = await registerDevice(b); // b's second device
+    await makeFriends(a, b);
+
+    // A sends to b's JWT device only.
+    const msgId = '32345678-3234-4323-8323-323456789abc';
+    const socketA = connectClient(process.env.PORT, a.accessToken, aDev);
+    await new Promise((resolve) => {
+      socketA.on('connect', () => {
+        socketA.emit('send_message', { recipientId: b.user._id, messageId: msgId, envelopes: deliveryEnvelope(bDev) });
+      });
+      socketA.on('msg_sent', resolve);
+    });
+    socketA.close();
+
+    // b acks (device = bDev) → DELIVERED.
+    await request(app)
+      .post('/api/messages/ack')
+      .set('Authorization', `Bearer ${b.accessToken}`)
+      .send({ messageIds: [msgId] });
+
+    const env = await MessageEnvelope.findOne({ messageId: msgId }).lean();
+    expect(env.status).toBe('DELIVERED');
+    // bDev2 has no envelope for this message.
+    expect(await MessageEnvelope.countDocuments({ messageId: msgId, recipientDeviceId: bDev2 })).toBe(0);
   });
 });

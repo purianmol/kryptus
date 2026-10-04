@@ -88,11 +88,11 @@ class ApiService {
 
   // ── Auth endpoints ──
 
-  async register(username, password) {
+  async register(username, password, deviceId) {
     const res = await fetch(`${API_BASE}/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, deviceId }),
     });
     const data = await res.json();
     if (res.ok) {
@@ -101,11 +101,11 @@ class ApiService {
     return { ok: res.ok, data };
   }
 
-  async login(username, password) {
+  async login(username, password, deviceId) {
     const res = await fetch(`${API_BASE}/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, password }),
+      body: JSON.stringify({ username, password, deviceId }),
     });
     const data = await res.json();
     if (res.ok) {

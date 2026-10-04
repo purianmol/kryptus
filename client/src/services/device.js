@@ -34,6 +34,20 @@ export function ensureDeviceId(userId) {
 }
 
 /**
+ * Generate (or reuse) the current browser's deviceId for auth calls.
+ * Persisted under a temp key; written to the userId-scoped key on success.
+ */
+export function generateDeviceId() {
+  const key = 'kryptus_pending_device';
+  let deviceId = localStorage.getItem(key);
+  if (!deviceId) {
+    deviceId = globalThis.crypto.randomUUID();
+    localStorage.setItem(key, deviceId);
+  }
+  return deviceId;
+}
+
+/**
  * Store the device's capability token (returned once at registration).
  * This is NOT key material — it authorizes device PATCH (pre-key/backup refill).
  * Persisted so the device can update its own backup without re-registering.

@@ -36,16 +36,34 @@ const SIG_64 = Buffer.alloc(64, 2).toString('base64');
 async function seedLegacy() {
   const request = require('supertest');
   const { app } = require('../src/index');
+  const aDevice = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const bDevice = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
   const aliceReg = await request(app).post('/api/auth/register').send({
     username: 'alice',
     password: 'Password123!',
+    deviceId: aDevice,
   });
   const bobReg = await request(app).post('/api/auth/register').send({
     username: 'bob',
     password: 'Password123!',
+    deviceId: bDevice,
   });
   const alice = { _id: aliceReg.body.user._id, token: aliceReg.body.accessToken };
   const bob = { _id: bobReg.body.user._id, token: bobReg.body.accessToken };
+
+  // Register the JWT-bound devices so device-scoped history resolves them.
+  const KEY_32 = Buffer.alloc(32, 1).toString('base64');
+  const SIG_64 = Buffer.alloc(64, 2).toString('base64');
+  await request(app).post('/api/v1/devices').set('Authorization', `Bearer ${aliceReg.body.accessToken}`).send({
+    deviceId: aDevice, identityKey: KEY_32, signingKey: KEY_32,
+    signedPreKey: { keyId: 1, publicKey: KEY_32, signature: SIG_64 },
+    oneTimePreKeys: [{ keyId: 1, publicKey: KEY_32 }],
+  });
+  await request(app).post('/api/v1/devices').set('Authorization', `Bearer ${bobReg.body.accessToken}`).send({
+    deviceId: bDevice, identityKey: KEY_32, signingKey: KEY_32,
+    signedPreKey: { keyId: 1, publicKey: KEY_32, signature: SIG_64 },
+    oneTimePreKeys: [{ keyId: 1, publicKey: KEY_32 }],
+  });
 
   const aliceBundle = await PublicKeyBundle.create({
     userId: alice._id,

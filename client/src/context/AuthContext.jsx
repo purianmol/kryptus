@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api from '../services/api';
+import { generateDeviceId, saveDeviceId } from '../services/device';
 
 const AuthContext = createContext(null);
 
@@ -38,10 +39,12 @@ export function AuthProvider({ children }) {
   }, []);
 
   const register = useCallback(async (username, password) => {
-    const { ok, data } = await api.register(username, password);
+    const deviceId = generateDeviceId();
+    const { ok, data } = await api.register(username, password, deviceId);
     if (ok) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
+      saveDeviceId(data.user._id, deviceId);
       // Account creation only. Key setup happens on /setup-passphrase with a
       // separate recovery passphrase — never with this password.
       accountPasswordRef.current = password;
@@ -69,12 +72,12 @@ export function AuthProvider({ children }) {
   );
 
   const login = useCallback(async (username, password) => {
-    const { ok, data } = await api.login(username, password);
+    const deviceId = generateDeviceId(); // reuse existing persisted deviceId if any
+    const { ok, data } = await api.login(username, password, deviceId);
     if (ok) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
-      // Authentication only. Key recovery requires a separately chosen
-      // recovery passphrase entered in the unlock screen.
+      saveDeviceId(data.user._id, deviceId);
     }
     return { ok, data };
   }, []);
