@@ -262,10 +262,17 @@ export default function Chat() {
 
           setConversations((prev) => {
             const existing = prev[contact._id] || [];
-            // Merge existing and new, deduplicating by id
+            // Merge existing and new, deduplicating by id. Correction 2: a history
+            // row with ciphertext:null is an "unavailable envelope" for THIS device
+            // (e.g. a sent message whose self_sync went to another device). Do not
+            // overwrite a cached envelope we can still decrypt with it.
             const mergedMap = new Map();
             for (const msg of existing) mergedMap.set(msg.id, msg);
-            for (const msg of decryptedMessages) mergedMap.set(msg.id, msg);
+            for (const msg of decryptedMessages) {
+              const cached = mergedMap.get(msg.id);
+              if (cached && cached.ciphertext && !msg.ciphertext) continue; // keep the good cached copy
+              mergedMap.set(msg.id, msg);
+            }
 
             // Order by (seq, createdAt): seq is the server-side monotonic
             // per-conversation order; createdAt is the tiebreak for legacy rows.

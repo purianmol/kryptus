@@ -42,27 +42,34 @@ async function historyFor(userId, peerId, deviceId) {
     const envelopes = await MessageEnvelope.find({ conversationId: conv }).lean();
 
     return logicals.map((l) => {
-      // F3: this device gets ITS envelope (delivery for received, self_sync for
-      // sent). v1 legacy envelopes (recipientDeviceId null) are device-agnostic.
+      // Correction 1: ONLY the envelope addressed to the requesting device.
+      // recipientId must equal the authenticated user. recipientDeviceId must
+      // equal the authenticated device, OR be null (v1 legacy, device-agnostic).
+      // Never return another device's delivery/self_sync envelope as a fallback.
       const env =
-        envelopes.find((e) => e.messageId === l._id && e.recipientDeviceId === deviceId) ||
-        envelopes.find((e) => e.messageId === l._id && e.recipientDeviceId == null) ||
-        envelopes.find((e) => e.messageId === l._id) ||
-        {};
+        envelopes.find(
+          (e) =>
+            e.messageId === l._id &&
+            String(e.recipientId) === String(userId) &&
+            (e.recipientDeviceId === deviceId || e.recipientDeviceId == null)
+        ) || {};
+      const hasEnvelope = !!env._id;
       return {
         messageId: l._id,
         seq: l.seq,
         senderId: l.senderId.toString(),
         recipientId: l.recipientId.toString(),
         senderDeviceId: env.senderDeviceId || 'legacy',
-        recipientDeviceId: env.recipientDeviceId || null,
+        recipientDeviceId: env.recipientDeviceId ?? null,
         purpose: env.purpose || 'delivery',
-        ciphertext: env.ciphertext,
-        iv: env.iv,
-        ephemeralKey: env.ephemeralKey || null,
-        signedPreKeyId: env.signedPreKeyId ?? null,
-        oneTimePreKeyId: env.oneTimePreKeyId ?? null,
-        kdfVersion: env.kdfVersion,
+        // Explicit unavailable representation: no other device's ciphertext is
+        // exposed. The logical message metadata is preserved.
+        ciphertext: hasEnvelope ? env.ciphertext : null,
+        iv: hasEnvelope ? env.iv : null,
+        ephemeralKey: hasEnvelope ? env.ephemeralKey || null : null,
+        signedPreKeyId: hasEnvelope ? env.signedPreKeyId ?? null : null,
+        oneTimePreKeyId: hasEnvelope ? env.oneTimePreKeyId ?? null : null,
+        kdfVersion: hasEnvelope ? env.kdfVersion : null,
         status: env.status,
         createdAt: l.createdAt,
       };
