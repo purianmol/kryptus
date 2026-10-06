@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const authenticate = require('../middleware/authenticate');
+const User = require('../models/User');
 const DeviceBundle = require('../models/DeviceBundle');
 const { isUuid, validateEncryptedBackup } = require('../utils/keyValidation');
 const { backupLimiter } = require('../middleware/rateLimit');
@@ -131,6 +132,18 @@ router.get('/:userId/devices', authenticate, async (req, res) => {
     if (!/^[0-9a-f]{24}$/i.test(userId)) {
       return res.status(400).json({ error: 'Invalid userId.' });
     }
+    if (String(userId) === req.user.userId) {
+      return res.status(400).json({ error: 'Use /keys/me for your own devices.' });
+    }
+
+    // F4: peer bundle retrieval requires an accepted friendship (authorization).
+    const me = await User.findById(req.user.userId).lean();
+    const isFriend = me.friends.some(
+      (f) => String(f.userId) === String(userId) && f.status === 'accepted'
+    );
+    if (!isFriend) {
+      return res.status(403).json({ error: 'Not authorized to view this user\'s devices.' });
+    }
 
     const devices = await DeviceBundle.find(
       { userId, revokedAt: null },
@@ -169,6 +182,18 @@ router.get('/:userId/device/:deviceId', authenticate, async (req, res) => {
     }
     if (!isUuid(deviceId)) {
       return res.status(400).json({ error: 'deviceId must be a UUIDv4.' });
+    }
+    if (String(userId) === req.user.userId) {
+      return res.status(400).json({ error: 'Use /keys/me for your own devices.' });
+    }
+
+    // F4: authorization — friendship required to fetch a peer's bundle.
+    const me = await User.findById(req.user.userId).lean();
+    const isFriend = me.friends.some(
+      (f) => String(f.userId) === String(userId) && f.status === 'accepted'
+    );
+    if (!isFriend) {
+      return res.status(403).json({ error: 'Not authorized to view this user\'s device.' });
     }
 
     // Consume exactly ONE unused one-time pre-key, serialized and race-free.

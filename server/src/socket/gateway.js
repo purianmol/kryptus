@@ -120,6 +120,27 @@ function emitDeviceEvent(userId, exceptSocketId, event, payload) {
 }
 
 /**
+ * F4: disconnect every socket belonging to a revoked device and drop it from the
+ * registry. Called by the revocation endpoint so a revoked device cannot keep a
+ * live connection or receive further events.
+ */
+function revokeDeviceSockets(userId, deviceId) {
+  const devices = connectionRegistry.get(userId);
+  if (!devices) return;
+  const sockets = devices.get(deviceId);
+  if (!sockets) return;
+  for (const socketId of sockets) {
+    const sock = gatewayIo?.sockets?.sockets?.get(socketId);
+    if (sock) {
+      sock.emit('device_revoked', { deviceId });
+      sock.disconnect(true);
+    }
+  }
+  devices.delete(deviceId);
+  if (devices.size === 0) connectionRegistry.delete(userId);
+}
+
+/**
  * Initialize Socket.io gateway on the given io instance
  */
 function initializeGateway(io) {
@@ -157,7 +178,19 @@ function initializeGateway(io) {
     socket.userId = decoded.userId;
     socket.username = decoded.username;
     socket.deviceId = deviceId;
-    next();
+
+    // F4: verify the socket's device is registered and NOT revoked before it can
+    // join the presence registry or receive events. A revoked/unregistered device
+    // must not connect.
+    DeviceBundle.findOne({ userId: socket.userId, deviceId, revokedAt: null })
+      .lean()
+      .then((bundle) => {
+        if (!bundle) {
+          return next(new Error('device_revoked'));
+        }
+        next();
+      })
+      .catch(() => next(new Error('Device verification failed.')));
   });
 
   io.on('connection', (socket) => {
@@ -483,4 +516,4 @@ function initializeGateway(io) {
   });
 }
 
-module.exports = { initializeGateway, getOnlineUsers, emitDeviceEvent };
+module.exports = { initializeGateway, getOnlineUsers, emitDeviceEvent, revokeDeviceSockets };

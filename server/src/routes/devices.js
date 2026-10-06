@@ -10,7 +10,7 @@ const {
   validateKeyBundle,
   validateEncryptedBackup,
 } = require('../utils/keyValidation');
-const { emitDeviceEvent } = require('../socket/gateway');
+const { emitDeviceEvent, revokeDeviceSockets } = require('../socket/gateway');
 
 /**
  * POST /api/v1/devices
@@ -250,6 +250,9 @@ router.delete('/:deviceId', authenticate, async (req, res) => {
       { userId: req.user.userId, deviceId, revoked: false },
       { $set: { revoked: true, revokedReason: 'device_revoked' } }
     );
+
+    // F4: disconnect this device's live sockets immediately.
+    revokeDeviceSockets(req.user.userId, deviceId);
 
     // Notify the user's OTHER devices that this device was revoked.
     emitDeviceEvent(req.user.userId, null, 'device_revoked', { deviceId });

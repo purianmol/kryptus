@@ -57,6 +57,11 @@ async function registerDevice(user, overrides = {}) {
   return body;
 }
 
+async function makeFriends(a, b) {
+  await request(app).post(`/api/users/request/${b.user._id}`).set('Authorization', `Bearer ${a.accessToken}`);
+  await request(app).post(`/api/users/accept/${a.user._id}`).set('Authorization', `Bearer ${b.accessToken}`);
+}
+
 describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
   it('GET /me lists own devices without leaking private keys', async () => {
     const u = await registerUser('meuser', UUID());
@@ -84,6 +89,7 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
   it('GET /:userId/devices lists a peer unrevoked devices (public keys only)', async () => {
     const alice = await registerUser('alice', UUID());
     const bob = await registerUser('bob', UUID());
+    await makeFriends(alice, bob);
     const devB1 = await registerDevice(bob);
     const devB2 = await registerDevice(bob);
     // Revoke one of bob's devices.
@@ -107,6 +113,7 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
   it('GET /:userId/device/:deviceId atomically consumes ONE distinct OTP per fetch', async () => {
     const alice = await registerUser('alice', UUID());
     const bob = await registerUser('bob', UUID());
+    await makeFriends(alice, bob);
     const devB = await registerDevice(bob, {
       oneTimePreKeys: [
         { keyId: 1, publicKey: KEY_32 },
@@ -146,6 +153,7 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
   it('does not serve a revoked device bundle', async () => {
     const alice = await registerUser('alice', UUID());
     const bob = await registerUser('bob', UUID());
+    await makeFriends(alice, bob);
     const devB = await registerDevice(bob);
     await request(app).delete(`/api/v1/devices/${devB.deviceId}`).set('Authorization', `Bearer ${bob.accessToken}`);
 
@@ -159,6 +167,7 @@ describe('Peer key routes (Phase 1) — /api/v1/keys', () => {
   it('returns 404 for a missing device', async () => {
     const alice = await registerUser('alice', UUID());
     const bob = await registerUser('bob', UUID());
+    await makeFriends(alice, bob);
 
     const res = await request(app)
       .get(`/api/v1/keys/${bob.user._id}/device/${UUID()}`)

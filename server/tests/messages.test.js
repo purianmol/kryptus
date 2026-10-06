@@ -421,17 +421,16 @@ describe('Messages API & Socket — ordering, dedup, persist-then-relay (F2 fano
     const bDev = b.deviceId;
     await makeFriends(a, b);
 
-    // Register a device for alice then revoke it; connect with a random deviceId
-    // (unregistered) → rejected.
+    // Connect with a random (unregistered) deviceId → handshake is rejected.
     const res = await new Promise((resolve) => {
       const socketA = connectClient(process.env.PORT, a.accessToken); // random (unregistered) deviceId
+      socketA.on('connect_error', (err) => { socketA.close(); resolve({ error: err.message }); });
       socketA.on('connect', () => {
-        socketA.emit('send_message', { recipientId: b.user._id, messageId: UUID(), envelopes: deliveryEnvelope(bDev) });
+        socketA.close();
+        resolve({ error: 'should-not-connect' });
       });
-      socketA.on('error_message', (e) => { socketA.close(); resolve(e); });
-      socketA.on('msg_sent', () => { socketA.close(); resolve({ error: 'should-not-send' }); });
     });
-    expect(res.error).toMatch(/not registered or was revoked/);
+    expect(res.error).toMatch(/device_revoked|not registered|revoked|Device verification failed/);
     expect(await LogicalMessage.countDocuments()).toBe(0);
   });
 
