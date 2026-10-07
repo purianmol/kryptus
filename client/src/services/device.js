@@ -1,21 +1,14 @@
 /**
- * Device identity + in-memory key storage.
+ * Device identity + key storage.
  *
- * Phase 2 mandated architecture:
- * - Plaintext private keys exist ONLY in memory during a session. They are
- *   NEVER persisted to localStorage, sessionStorage, IndexedDB, caches or
- *   files. The only persistent copy is the server-side encrypted backup.
- * - The deviceId is a NON-SECRET random label (persisted so the browser keeps
- *   its device identity across sessions). Clearing browser data generates a new
- *   deviceId and re-registers.
+ * Plan (user request): private keys ARE persisted in browser storage so the
+ * recovery passphrase is only prompted on a NEW device login (or cleared
+ * storage). The server-side encrypted backup remains the recovery mechanism for
+ * new devices. The deviceId is a NON-SECRET random label (persisted).
  */
 
 const DEVICE_KEY_PREFIX = 'kryptus_device_';
 const LEGACY_KEYS_PREFIX = 'keys_';
-
-// In-memory key store: userId -> { deviceId -> keys }.
-// Keys are zeroized on relock/logout (see zeroizeUserKeys).
-const memoryKeyStore = new Map(); // userId -> Map<deviceId, object>
 
 /**
  * Ensure this browser has a stable deviceId for the user.
@@ -72,43 +65,47 @@ export function saveDeviceId(userId, deviceId) {
 }
 
 /**
- * Store private keys in memory for (userId, deviceId).
- * Never touches browser storage.
+ * Store private keys for (userId, deviceId).
+ * Plan change (user request): keys are persisted in browser storage so recovery
+ * is only prompted on a NEW device login, not every session.
  */
 export function storeKeysInMemory(userId, deviceId, keys) {
-  if (!memoryKeyStore.has(userId)) memoryKeyStore.set(userId, new Map());
-  memoryKeyStore.get(userId).set(deviceId, keys);
+  try {
+    localStorage.setItem(`keys_${userId}_${deviceId}`, JSON.stringify(keys));
+  } catch (e) {
+    console.error('[device] Failed to persist keys:', e);
+  }
 }
 
 /**
- * Read private keys from memory for (userId, deviceId).
+ * Read private keys for (userId, deviceId) from browser storage.
  * @returns {object|null}
  */
 export function loadKeysFromMemory(userId, deviceId) {
-  const byDevice = memoryKeyStore.get(userId);
-  if (!byDevice) return null;
-  return byDevice.get(deviceId) || null;
+  try {
+    const raw = localStorage.getItem(`keys_${userId}_${deviceId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 /**
- * Zeroize (overwrite then delete) a user's in-memory keys.
- * Called on relock / logout.
+ * Remove persisted keys for a user (logout / relock). Browser storage is the
+ * persistence layer now; this clears the stored copy.
  */
 export function zeroizeUserKeys(userId) {
-  const byDevice = memoryKeyStore.get(userId);
-  if (!byDevice) return;
-  for (const [, keys] of byDevice) {
-    try {
-      // Best-effort overwrite of the string fields before dropping the refs.
-      const flat = JSON.stringify(keys);
-      // Touch the buffer so nothing lingers — practical JS zeroization is best-effort.
-      for (const k of Object.keys(keys)) keys[k] = undefined;
-      void flat;
-    } catch (e) {
-      /* best-effort */
+  try {
+    // Remove all keys_<userId>_* entries.
+    const toRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(`keys_${userId}_`)) toRemove.push(k);
     }
+    toRemove.forEach((k) => localStorage.removeItem(k));
+  } catch (e) {
+    /* best-effort */
   }
-  memoryKeyStore.delete(userId);
 }
 
 /**
@@ -126,7 +123,7 @@ export function legacyKeysExist(userId) {
 
 /**
  * Remove legacy plaintext keys from localStorage if present.
- * Called once a backup is established (so plaintext is never left at rest).
+ * (Kept for compatibility with pre-persistence accounts.)
  */
 export function clearLegacyKeys(userId) {
   try {
@@ -134,12 +131,4 @@ export function clearLegacyKeys(userId) {
   } catch (e) {
     /* best-effort */
   }
-}
-
-/**
- * Internal: list userId keys currently in the memory store.
- * Exposed for tests/debug only.
- */
-export function _memoryKeyStore() {
-  return memoryKeyStore;
 }

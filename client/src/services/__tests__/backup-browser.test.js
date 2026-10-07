@@ -92,9 +92,8 @@ describe('browser-side key backup recovery (no Node Buffer)', () => {
     ).rejects.toMatchObject({ name: 'OperationError' });
   });
 
-  it('never persists private keys to browser storage', async () => {
+  it('persists private keys to browser storage (plan change)', async () => {
     expect(globalThis.Buffer).toBeUndefined();
-    const localSpy = vi.spyOn(window.localStorage, 'setItem');
     const sessionSpy = vi.spyOn(window.sessionStorage, 'setItem');
     const { privateKeys } = generateDeviceKeyBundle();
 
@@ -102,16 +101,16 @@ describe('browser-side key backup recovery (no Node Buffer)', () => {
     const restored = await decryptPrivateKeys(backup, PASSPHRASE, CONTEXT);
     storeKeysInMemory(CONTEXT.userId, CONTEXT.deviceId, restored);
 
-    expect(localSpy).not.toHaveBeenCalled();
+    // Keys ARE persisted to localStorage (plan change) so recovery is only
+    // needed on a new device. No keys in sessionStorage.
+    const stored = loadKeysFromMemory(CONTEXT.userId, CONTEXT.deviceId);
+    expect(stored).not.toBeNull();
+    expect(JSON.stringify(stored)).toContain('secretKey');
     expect(sessionSpy).not.toHaveBeenCalled();
-    expect(Object.keys(window.localStorage)).toHaveLength(0);
-    expect(Object.keys(window.sessionStorage)).toHaveLength(0);
-    expect(JSON.stringify(window.localStorage)).not.toContain('secretKey');
-    expect(JSON.stringify(window.sessionStorage)).not.toContain('secretKey');
-    expect(JSON.stringify(restored)).toContain('secretKey'); // key exists in memory only
     expect(globalThis.indexedDB).toBeUndefined();
 
-    localSpy.mockRestore();
     sessionSpy.mockRestore();
+    zeroizeUserKeys(CONTEXT.userId);
+    expect(loadKeysFromMemory(CONTEXT.userId, CONTEXT.deviceId)).toBeNull();
   });
 });

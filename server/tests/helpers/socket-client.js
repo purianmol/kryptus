@@ -5,7 +5,7 @@ const { io: ioClient } = require('socket.io-client');
  * Accepts a URL ("http://127.0.0.1:5999") or a bare port (5999).
  * Returns the client socket (call .close() when done).
  */
-function connectClient(url, token) {
+function connectClient(url, token, deviceId) {
   // Accept "5999", 5999, or "http://127.0.0.1:5999".
   const base =
     typeof url === 'string' && url.startsWith('http')
@@ -14,7 +14,7 @@ function connectClient(url, token) {
   return ioClient(base, {
     transports: ['websocket'],
     reconnection: false,
-    auth: { token, deviceId: crypto.randomUUID(), protoVersion: 1 },
+    auth: { token, deviceId: deviceId || crypto.randomUUID(), protoVersion: 1 },
     timeout: 5000,
   });
 }

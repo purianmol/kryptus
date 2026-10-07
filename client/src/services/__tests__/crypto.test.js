@@ -37,6 +37,9 @@ globalThis.localStorage = {
   getItem: (k) => (storage.has(k) ? storage.get(k) : null),
   setItem: (k, v) => storage.set(k, String(v)),
   removeItem: (k) => storage.delete(k),
+  clear: () => storage.clear(),
+  get length() { return storage.size; },
+  key: (i) => Array.from(storage.keys())[i] ?? null,
 };
 
 describe('crypto service', () => {
@@ -376,7 +379,7 @@ describe('device service (memory-only keys)', () => {
     expect(ensureDeviceId('userB')).not.toBe(a);
   });
 
-  it('keeps keys in memory and zeroizes on relock', () => {
+  it('persists keys to browser storage and clears on relock (plan change)', () => {
     const userId = 'userX';
     const deviceId = ensureDeviceId(userId);
     const keys = { identityKey: { secretKey: 'top-secret' } };
