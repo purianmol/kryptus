@@ -29,6 +29,8 @@ import {
   zeroizeUserKeys,
   legacyKeysExist,
   clearLegacyKeys,
+  generateDeviceId,
+  markLastUser,
 } from '../device';
 
 // minimal localStorage shim for device.js tests
@@ -379,17 +381,36 @@ describe('device service (memory-only keys)', () => {
     expect(ensureDeviceId('userB')).not.toBe(a);
   });
 
-  it('persists keys to browser storage and clears on relock (plan change)', () => {
-    const userId = 'userX';
-    const deviceId = ensureDeviceId(userId);
-    const keys = { identityKey: { secretKey: 'top-secret' } };
+  it('logout→login cycle: keys survive and old messages still decrypt (regression)', async () => {
+    // Simulates: register → store keys → logout (zeroize(undefined) — harmless)
+    // → login (generateDeviceId returns the SAME deviceId) → load keys → decrypt.
+    const userId = 'cycleUser';
+    const deviceId = generateDeviceId();
+    const { privateKeys } = generateDeviceKeyBundle();
 
-    expect(loadKeysFromMemory(userId, deviceId)).toBeNull();
-    storeKeysInMemory(userId, deviceId, keys);
-    expect(loadKeysFromMemory(userId, deviceId).identityKey.secretKey).toBe('top-secret');
+    // 1. Registration: device + keys persisted.
+    saveDeviceId(userId, deviceId);
+    markLastUser(userId);
+    storeKeysInMemory(userId, deviceId, privateKeys);
 
-    zeroizeUserKeys(userId);
-    expect(loadKeysFromMemory(userId, deviceId)).toBeNull();
+    // 2. A message was received/encrypted under these keys.
+    const peer = generateDeviceKeyBundle();
+    const secretA = performKeyExchange(privateKeys.identityKey.secretKey, peer.publicBundle.identityKey);
+    const { ciphertext, iv } = encryptMessage('hello after re-login', secretA);
+
+    // 3. Logout: user cleared, zeroize called WITHOUT a userId (as CryptoContext does).
+    localStorage.removeItem('user');
+    zeroizeUserKeys();
+
+    // 4. Login: generateDeviceId() must return the SAME deviceId (via lastUser marker).
+    const loginDeviceId = generateDeviceId();
+    expect(loginDeviceId).toBe(deviceId);
+
+    // 5. Keys must still be loadable (NOT wiped by logout).
+    const restored = loadKeysFromMemory(userId, loginDeviceId);
+    expect(restored).not.toBeNull();
+    const secretB = performKeyExchange(restored.identityKey.secretKey, peer.publicBundle.identityKey);
+    expect(decryptMessage(ciphertext, iv, secretB)).toBe('hello after re-login');
   });
 
   it('detects and clears legacy plaintext keys', () => {

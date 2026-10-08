@@ -28,16 +28,31 @@ export function ensureDeviceId(userId) {
 
 /**
  * Generate (or reuse) the current browser's deviceId for auth calls.
- * Persisted under a temp key; written to the userId-scoped key on success.
+ * Prefers the most recently used per-user deviceId (so a partial storage clear
+ * cannot cause a NEW deviceId that would orphan the stored private keys), then
+ * falls back to the pending browser deviceId, else a fresh UUID.
  */
 export function generateDeviceId() {
-  const key = 'kryptus_pending_device';
-  let deviceId = localStorage.getItem(key);
-  if (!deviceId) {
-    deviceId = globalThis.crypto.randomUUID();
-    localStorage.setItem(key, deviceId);
+  // If we remember which user was last logged in, reuse THEIR deviceId so the
+  // login deviceId always matches the one owning stored keys.
+  const lastUser = localStorage.getItem('kryptus_last_user');
+  if (lastUser) {
+    const perUser = localStorage.getItem(`${DEVICE_KEY_PREFIX}${lastUser}`);
+    if (perUser) return perUser;
   }
+  const pending = localStorage.getItem('kryptus_pending_device');
+  if (pending) return pending;
+  const deviceId = globalThis.crypto.randomUUID();
+  localStorage.setItem('kryptus_pending_device', deviceId);
   return deviceId;
+}
+
+/**
+ * Remember the user that just logged in, so a later login on this browser reuses
+ * their deviceId (and therefore their stored private keys).
+ */
+export function markLastUser(userId) {
+  localStorage.setItem('kryptus_last_user', userId);
 }
 
 /**

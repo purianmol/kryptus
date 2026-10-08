@@ -1,6 +1,6 @@
 import { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import api from '../services/api';
-import { generateDeviceId, saveDeviceId } from '../services/device';
+import { generateDeviceId, saveDeviceId, markLastUser } from '../services/device';
 
 const AuthContext = createContext(null);
 
@@ -45,6 +45,7 @@ export function AuthProvider({ children }) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
       saveDeviceId(data.user._id, deviceId);
+      markLastUser(data.user._id);
       // Account creation only. Key setup happens on /setup-passphrase with a
       // separate recovery passphrase — never with this password.
       accountPasswordRef.current = password;
@@ -72,12 +73,17 @@ export function AuthProvider({ children }) {
   );
 
   const login = useCallback(async (username, password) => {
-    const deviceId = generateDeviceId(); // reuse existing persisted deviceId if any
+    // Login binds the SAME deviceId that owns the stored private keys, so
+    // re-login after logout always decrypts old messages. generateDeviceId()
+    // returns the persisted browser deviceId, which is stable across logout
+    // (logout only clears the session, never the device identity or keys).
+    const deviceId = generateDeviceId();
     const { ok, data } = await api.login(username, password, deviceId);
     if (ok) {
       setUser(data.user);
       localStorage.setItem('user', JSON.stringify(data.user));
       saveDeviceId(data.user._id, deviceId);
+      markLastUser(data.user._id);
     }
     return { ok, data };
   }, []);
